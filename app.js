@@ -10,6 +10,7 @@ const names = { overview: 'Overview', transactions: 'Transactions', categories: 
 const subtitles = { overview: 'A clear view of where your money goes.', transactions: 'Find, review and update your entries.', categories: 'Explore what you spend, category by category.', settings: 'Manage your currency, exports and Drive archive.' };
 const today = () => dateKey();
 let month = today().slice(0, 7);
+let followCurrentMonth = true;
 let typeFilter = '';
 let categoryFilter = '';
 let query = '';
@@ -17,6 +18,45 @@ let editing;
 let toastTimer;
 let installEvent;
 let cloudError = '';
+let autoTestAt = 0;
+let autoTestStatus = '';
+let testTimer;
+const lockDelay = 5 * 60 * 1000;
+let unlocked = false;
+let lastActivity = Date.now();
+let unlockAfter = 0;
+let failedUnlocks = 0;
+const lockEnabled = () => Boolean(prefs.read('privacyLock'));
+const locked = () => lockEnabled() && !unlocked;
+const themes = ['System', 'Light', 'Dark', 'Ocean'];
+const applyTheme = () => {
+  document.documentElement.dataset.theme = prefs.read('theme', 'System').toLowerCase();
+  const meta = document.querySelector('meta[name="theme-color"]');
+  const theme = document.documentElement.dataset.theme;
+  meta.content = theme === 'dark' || (theme === 'system' && matchMedia('(prefers-color-scheme: dark)').matches) ? '#181627' :
+    theme === 'ocean' ? '#eef8fa' : '#f7f7fc';
+};
+async function passphraseHash(passphrase, salt) {
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey('raw', encoder.encode(passphrase), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({
+    name: 'PBKDF2', salt: encoder.encode(salt), iterations: 600000, hash: 'SHA-256'
+  }, key, 256);
+  return Array.from(new Uint8Array(bits), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+async function matchesPassphrase(passphrase) {
+  const [salt, hash] = prefs.read('privacyLock').split('.');
+  return Boolean(hash) && await passphraseHash(passphrase, salt) === hash;
+}
+function lockApp() {
+  if (!lockEnabled()) return;
+  unlocked = false;
+  if (editor.open) editor.close();
+  form.reset();
+  editing = undefined;
+  toast('');
+  render();
+}
 const currency = () => prefs.read('currency', 'INR');
 const formatter = (compact) => new Intl.NumberFormat(undefined, {
   style: 'currency', currency: currency(), notation: compact ? 'compact' : 'standard', maximumFractionDigits: compact ? 1 : 2,
@@ -32,6 +72,12 @@ const monthAt = (offset, anchor = today().slice(0, 7)) => {
 };
 const monthText = (key, short = false) => new Intl.DateTimeFormat(undefined, { month: short ? 'short' : 'long', ...(short ? {} : { year: 'numeric' }) }).format(new Date(key + '-01T12:00:00'));
 const dateText = key => new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' }).format(new Date(key + 'T12:00:00'));
+function periodDescription(key) {
+  if (!key) return 'All time';
+  const [year, number] = key.split('-').map(Number);
+  const last = new Date(year, number, 0).getDate();
+  return dateText(key + '-01') + ' – ' + dateText(key + '-' + last);
+}
 const sum = rows => rows.reduce((total, row) => total + row.amount, 0);
 const byType = (rows, type) => rows.filter(row => row.type === type);
 const allReal = () => latest([...drive.archive, ...pending()]).filter(row => !row.deleted);
@@ -69,7 +115,7 @@ function months(rows) {
     '<option value="' + key + '"' + (key === month ? ' selected' : '') + '>' + monthText(key) + '</option>').join('');
 }
 function top(current, rows) {
-  return '<header class="top"><div><h1>' + names[current] + '</h1><p>' + subtitles[current] + '</p></div><div class="actions">' +
+  return '<header class="top"><div><h1>' + names[current] + '</h1><p>' + (current === 'settings' ? subtitles[current] : periodDescription(month)) + '</p></div><div class="actions">' +
     (current !== 'settings' ? '<select class="period" id="period" aria-label="Reporting period">' + months(rows) + '</select><button class="button primary" data-action="add"><span aria-hidden="true">＋</span> Add transaction</button>' : '') + '</div></header>';
 }
 function metric(label, amount, style, icon, caption) {
@@ -166,13 +212,25 @@ function settings() {
     esc(client) + '"' + (prefs.read('owner') ? ' readonly' : '') + '></label>' + (prefs.read('owner') ? '' : '<button class="button">Save Drive setup</button>') +
     '</form><div class="actions"><button class="button primary" data-action="sync"' + disabled + '>' + (drive.busy ? 'Working…' : 'Sync now') +
     '</button><button class="button" data-action="history"' + disabled + '>Open Drive history</button></div>' +
+    '<div class="sync-test"><h3>Test weekly sync</h3><p>Add a test transaction, then start a 20-second test. Keep Folio open and online. The test uploads your pending changes.</p>' +
+    '<button class="button" data-action="' + (autoTestAt ? 'cancel-test' : 'test-sync') + '"' +
+    (autoTestAt ? '' : disabled) + '>' + (autoTestAt ? 'Cancel test' : 'Start automatic sync test') + '</button>' +
+    (autoTestStatus ? '<p role="status">' + esc(autoTestStatus) + '</p>' : '') + '</div>' +
     (cloudError ? '<p role="status" class="negative">' + esc(cloudError) + '</p>' : '') +
     '</section><section class="card"><div class="section-head"><h2>Preferences &amp; export</h2></div><label>Display and entry currency<select id="currency">' +
-    options(currencies, currency()) + '</select></label><p>Each transaction keeps its original currency. The dashboard shows one currency at a time.</p><div class="actions">' +
+    options(currencies, currency()) + '</select></label><p>Each transaction keeps its original currency. The dashboard shows one currency at a time.</p>' +
+    '<label>Theme<select id="theme">' + options(themes, prefs.read('theme', 'System')) + '</select></label><div class="actions">' +
     '<button class="button" data-action="csv-all">↓ Export all CSV</button><button class="button" data-action="json">↓ Export JSON</button></div>' +
     '<p>Exports use your available journal. Load Drive history first when you need archived entries.</p><div class="actions"><button class="button" data-action="demo">' +
     (isDemo() ? 'Exit sample mode' : 'Explore sample data') + '</button>' + (installEvent ? '<button class="button" data-action="install">Install app</button>' : '') +
-    '</div><p>To install manually, use Add to Home Screen or Install in your mobile browser menu.</p></section></div>';
+    '</div><p>To install manually, use Add to Home Screen or Install in your mobile browser menu.</p></section>' +
+    '<section class="card"><div class="section-head"><h2>Privacy lock</h2><span class="badge">' + (lockEnabled() ? 'On' : 'Off') + '</span></div>' +
+    '<p>Hide your journal on startup or after five minutes without activity. The lock applies to this browser or installed app. Stored entries remain readable through browser storage tools.</p>' +
+    '<form id="lock-settings"><label>' + (lockEnabled() ? 'Current passphrase' : 'Create a passphrase') +
+    '<input name="passphrase" type="password" required maxlength="128" minlength="8" autocomplete="' + (lockEnabled() ? 'current-password' : 'new-password') + '"></label>' +
+    (lockEnabled() ? '' : '<label>Confirm passphrase<input name="confirm" type="password" required maxlength="128" minlength="8" autocomplete="new-password"></label>') +
+    '<div class="actions"><button class="button">' + (lockEnabled() ? 'Turn off lock' : 'Enable privacy lock') + '</button>' +
+    (lockEnabled() ? '<button type="button" class="button primary" data-action="lock">Lock now</button>' : '') + '</div></form></section></div>';
 }
 function periodRows(rows) {
   return month ? rows.filter(row => row.date.startsWith(month)) : rows;
@@ -185,6 +243,16 @@ function renderResults(period = periodRows(rowsForView())) {
   document.querySelector('#result-count').textContent = matches.length + (matches.length === 1 ? ' transaction' : ' transactions');
 }
 function render() {
+  const sidebar = document.querySelector('.sidebar');
+  sidebar.hidden = locked();
+  if (locked()) {
+    if (main.querySelector('#unlock-form')) return;
+    main.innerHTML = '<section class="card lock-card"><h1>Folio is locked</h1><p>Enter your passphrase to open your journal.</p>' +
+      '<form id="unlock-form"><label>Passphrase<input name="passphrase" type="password" required maxlength="128" autocomplete="current-password"></label>' +
+      '<p id="unlock-error" role="status"></p><button class="button primary">Unlock Folio</button></form></section>';
+    return;
+  }
+  if (followCurrentMonth) month = today().slice(0, 7);
   const current = page();
   document.querySelectorAll('nav [data-page]').forEach(link => {
     if (link.dataset.page === current) link.setAttribute('aria-current', 'page');
@@ -236,14 +304,14 @@ function exportFile(content, extension, mime) {
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
-async function runSync(mode) {
-  if (drive.busy || (mode === 'auto' && (!drive.authorized || !drive.due || !pending().length || document.hidden))) return;
+async function runSync(mode, testDue = false) {
+  if (locked() || drive.busy || (mode === 'auto' && (!drive.authorized || (!drive.due && !testDue) || !pending().length || document.hidden))) return false;
   if (!navigator.onLine) {
     if (mode !== 'auto') toast('Connect to the internet to access Google Drive.');
-    return;
+    return false;
   }
   cloudError = '';
-  const result = sync(mode);
+  const result = sync(mode, { testDue });
   if (mode !== 'auto') {
     prefs.write('demo', 'no');
     render();
@@ -251,12 +319,40 @@ async function runSync(mode) {
   try {
     const message = await result;
     if (message || mode === 'history') toast(message ?? 'Drive history loaded.');
+    return mode === 'history' ? drive.loaded : Boolean(message);
   } catch (error) {
     cloudError = error.message;
     toast(cloudError);
+    return false;
   } finally {
     render();
   }
+}
+async function checkSchedule() {
+  if (document.hidden || locked()) return;
+  if (autoTestAt) {
+    if (Date.now() < autoTestAt || drive.busy || !navigator.onLine) return;
+    autoTestAt = 0;
+    autoTestStatus = 'Automatic sync is running…';
+    render();
+    const hasPending = pending().length > 0;
+    const success = await runSync('auto', true);
+    autoTestStatus = success ? 'Automatic sync test passed. Check that your pending count is zero.' :
+      hasPending ? 'Automatic sync test failed. ' + (cloudError || 'Reconnect Google Drive and try again.') :
+      'There were no pending changes. Add a test transaction and try again.';
+    render();
+    return;
+  }
+  await runSync('auto');
+}
+async function startSyncTest() {
+  if (!pending().length) { toast('Add a test transaction before starting the timer.'); return; }
+  if (!drive.authorized && !await runSync('history')) return;
+  autoTestAt = Date.now() + 20000;
+  autoTestStatus = 'Test scheduled for ' + new Date(autoTestAt).toLocaleTimeString() + '. Keep Folio open.';
+  clearTimeout(testTimer);
+  testTimer = setTimeout(checkSchedule, 20000);
+  render();
 }
 main.addEventListener('click', async event => {
   const button = event.target.closest('button');
@@ -287,6 +383,14 @@ main.addEventListener('click', async event => {
       break;
     case 'history': await runSync('history'); break;
     case 'sync': await runSync('manual'); break;
+    case 'test-sync': await startSyncTest(); break;
+    case 'cancel-test':
+      autoTestAt = 0;
+      clearTimeout(testTimer);
+      autoTestStatus = 'Automatic sync test canceled.';
+      render();
+      break;
+    case 'lock': lockApp(); break;
     case 'csv-filtered':
     case 'csv-all':
     case 'json': {
@@ -314,12 +418,56 @@ main.addEventListener('input', event => {
 });
 main.addEventListener('change', event => {
   const { id, value } = event.target;
-  if (id === 'period') month = value;
+  if (id === 'period') { month = value; followCurrentMonth = month === today().slice(0, 7); }
   else if (id === 'type-filter') { typeFilter = value; renderResults(); return; }
   else if (id === 'category-filter') { categoryFilter = value; renderResults(); return; }
   else if (id === 'currency') prefs.write('currency', value);
+  else if (id === 'theme') { prefs.write('theme', value); applyTheme(); return; }
   else return;
   render();
+});
+main.addEventListener('submit', async event => {
+  const target = event.target;
+  if (!['unlock-form', 'lock-settings'].includes(target.id)) return;
+  event.preventDefault();
+  const { passphrase, confirm: confirmation } = Object.fromEntries(new FormData(target));
+  const button = target.querySelector('button');
+  button.disabled = true;
+  try {
+    if (target.id === 'unlock-form') {
+      const error = target.querySelector('#unlock-error');
+      if (Date.now() < unlockAfter) { error.textContent = 'Wait a few seconds and try again.'; return; }
+      if (!await matchesPassphrase(passphrase)) {
+        failedUnlocks++;
+        if (failedUnlocks >= 3) unlockAfter = Date.now() + 15000;
+        error.textContent = 'Incorrect passphrase.';
+        return;
+      }
+      failedUnlocks = 0;
+      unlockAfter = 0;
+      unlocked = true;
+      lastActivity = Date.now();
+      render();
+      return;
+    }
+    if (lockEnabled()) {
+      if (!await matchesPassphrase(passphrase)) { toast('Incorrect passphrase.'); return; }
+      prefs.write('privacyLock', '');
+      toast('Privacy lock turned off.');
+    } else {
+      if (passphrase !== confirmation) { toast('The passphrases must match.'); return; }
+      const salt = crypto.randomUUID();
+      prefs.write('privacyLock', salt + '.' + await passphraseHash(passphrase, salt));
+      unlocked = true;
+      lastActivity = Date.now();
+      toast('Privacy lock enabled.');
+    }
+    render();
+  } catch {
+    toast('The privacy lock could not be updated.');
+  } finally {
+    button.disabled = false;
+  }
 });
 main.addEventListener('submit', event => {
   if (event.target.id !== 'drive-config') return;
@@ -356,7 +504,6 @@ form.addEventListener('submit', event => {
   try {
     save(fields, editing);
     prefs.write('demo', 'no');
-    month = fields.date.slice(0, 7);
     query = typeFilter = categoryFilter = '';
     editor.close();
     render();
@@ -364,11 +511,36 @@ form.addEventListener('submit', event => {
   } catch (error) { toast(error.message || 'Could not save to this device.'); }
 });
 window.addEventListener('hashchange', () => { render(); window.scrollTo(0, 0); if (page() === 'settings' && prefs.read('client')) prepareGoogle(); });
-window.addEventListener('storage', event => { if (prefs.owns(event.key)) render(); });
-window.addEventListener('online', () => runSync('auto'));
-document.addEventListener('visibilitychange', () => runSync('auto'));
+window.addEventListener('storage', event => {
+  if (!prefs.owns(event.key)) return;
+  if (event.key.endsWith(':privacyLock')) {
+    unlocked = false;
+    if (lockEnabled()) lockApp();
+  }
+  applyTheme();
+  render();
+});
+for (const type of ['pointerdown', 'keydown']) {
+  document.addEventListener(type, () => {
+    if (lockEnabled() && unlocked && Date.now() - lastActivity >= lockDelay) lockApp();
+    lastActivity = Date.now();
+  }, { capture: true });
+}
+window.addEventListener('online', checkSchedule);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  if (lockEnabled() && unlocked && Date.now() - lastActivity >= lockDelay) lockApp();
+  if (followCurrentMonth && month !== today().slice(0, 7)) render();
+  checkSchedule();
+});
 window.addEventListener('beforeinstallprompt', event => { event.preventDefault(); installEvent = event; if (page() === 'settings') render(); });
-setInterval(() => runSync('auto'), 60000);
+setInterval(() => {
+  if (lockEnabled() && unlocked && Date.now() - lastActivity >= lockDelay) lockApp();
+  if (followCurrentMonth && month !== today().slice(0, 7)) render();
+  checkSchedule();
+}, 30000);
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
+applyTheme();
 if (prefs.read('client') && navigator.onLine) prepareGoogle();
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(error => console.warn('Offline setup:', error));
 render();

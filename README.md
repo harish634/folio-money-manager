@@ -36,3 +36,13 @@ The repository contains application code. Your journal entries stay in the brows
 - Folio writes changes to a private application-data folder in Google Drive. It reads back the uploaded batch before deleting the corresponding local entries. Archived transactions stay visible during the current session and are available again via **Open Drive history** after reopening. Offline after a restart, you can see the local changes that are still pending.
 - When two devices edit the same transaction, Folio applies the version with the latest edit timestamp. Synced deletions disappear from the journal and exports. Older archive batches stay in Drive.
 - Export transaction search results as CSV. In **Settings**, export all available real transactions across currencies as CSV or JSON. Load Drive history first for a complete export.
+
+## Test automatic sync and set a privacy lock
+
+1. Add a small test transaction and choose **Settings → Start automatic sync test**. Authorize Google Drive if asked.
+2. Keep Folio open and online. In 20 seconds the automatic scheduler treats the sync as due and uploads your pending changes. The test uses the same archive and cleanup path as weekly sync.
+3. Check the result and pending count in Settings. Reopen Folio and choose **Open Drive history** to confirm recovery.
+
+You can select **System**, **Light**, **Dark** or **Ocean** in Settings. The reporting period defaults to the current calendar month, including February and leap years. Select an earlier month or **All time** when needed.
+
+The optional **Privacy lock** requires a passphrase when reopening Folio and after five minutes without activity. It applies to the current browser or installed app. It hides the interface and does not encrypt browser storage or Drive archives. Remember your passphrase before enabling it. Clearing the site's browser storage also removes unsynced changes.

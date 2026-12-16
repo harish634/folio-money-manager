@@ -1,11 +1,16 @@
-const cacheName = 'folio-shell-v1';
+const cachePrefix = 'folio-shell:' + self.registration.scope + ':';
+const cacheName = cachePrefix + 'v2';
 const assets = ['./', './index.html', './app.js', './ledger.js', './styles.css', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(cacheName).then(cache => cache.addAll(assets)));
 });
 self.addEventListener('activate', event => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil((async () => {
+    const names = await caches.keys();
+    await Promise.all(names.filter(name => name.startsWith(cachePrefix) && name !== cacheName).map(name => caches.delete(name)));
+    await self.clients.claim();
+  })());
 });
 self.addEventListener('fetch', event => {
   if (event.request.method !== 'GET') return;

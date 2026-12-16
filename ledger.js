@@ -164,7 +164,7 @@ async function upload(rows) {
   fileCache.set(id, records);
   archive = latest([...archive, ...records]);
 }
-export async function sync(mode) {
+export async function sync(mode, { testDue = false } = {}) {
   if (busy) return;
   busy = true;
   try {
@@ -173,7 +173,7 @@ export async function sync(mode) {
       await authorize();
     }
     await refresh();
-    if (mode === 'history' || (mode === 'auto' && !drive.due)) return;
+    if (mode === 'history' || (mode === 'auto' && !drive.due && !testDue)) return;
     const snapshot = pending();
     const known = new Map(archive.map(row => [row.id, row]));
     const winners = latest([...archive, ...snapshot]);
