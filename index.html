@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="folio-google-client-id" content="405212067244-k3nufq2atuhgmt8amdpmcror4liscn6h.apps.googleusercontent.com">
+  <meta name="theme-color" content="#f7f7fc">
+  <meta name="description" content="Folio is your personal spending and income journal.">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="apple-touch-icon" href="./icon-192.png">
+  <link rel="icon" href="./icon-192.png">
+  <link rel="stylesheet" href="./styles.css">
+  <title>Folio — Money manager</title>
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="#overview" aria-label="Folio overview"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>folio<small>Money manager</small></span></a>
+    <nav aria-label="Main navigation">
+      <a href="#overview" data-page="overview"><span aria-hidden="true">◫</span>Overview</a>
+      <a href="#transactions" data-page="transactions"><span aria-hidden="true">↔</span>Transactions</a>
+      <a href="#categories" data-page="categories"><span aria-hidden="true">◉</span>Categories</a>
+      <a href="#settings" data-page="settings"><span aria-hidden="true">⚙</span>Settings</a>
+    </nav>
+    <a class="side-status" href="#settings"><b aria-hidden="true">☁</b><span>Google Drive<small id="side-status">Offline ready</small></span><span aria-hidden="true">›</span></a>
+  </aside>
+  <main id="main"></main>
+  <dialog id="editor" aria-labelledby="editor-title">
+    <form id="entry-form">
+      <div class="dialog-head"><h2 id="editor-title">Add transaction</h2><button type="button" class="icon-button" id="editor-close" aria-label="Close">×</button></div>
+      <label>Type<select name="type"><option value="expense">Expense</option><option value="income">Income</option></select></label>
+      <label>Description<input name="description" required maxlength="100" placeholder="e.g. Weekly groceries"></label>
+      <div class="form-grid"><label>Amount <span id="amount-currency"></span><input name="amount" type="number" required min="0.01" max="999999999" step="0.01" inputmode="decimal" placeholder="0.00"></label><label>Date<input name="date" type="date" required min="1900-01-01" max="9999-12-31"></label></div>
+      <label>Category<select name="category"></select></label>
+      <label>Note <span class="muted">· optional</span><input name="note" maxlength="240" placeholder="Anything to remember?"></label>
+      <div class="dialog-actions"><button type="button" class="button danger" id="delete-entry">Delete</button><button class="button primary" type="submit">Save transaction</button></div>
+    </form>
+  </dialog>
+  <div id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
+
