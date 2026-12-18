@@ -18,8 +18,10 @@ body:has(.lock-card) main{display:grid;place-items:center;min-height:100dvh;marg
 .lock-card form{display:grid;gap:9px}
 .lock-card #unlock-error{margin:0;color:var(--danger,#a33450)}
 .lock-card #unlock-error:empty{display:none}
-.sync-test{border-top:1px solid var(--line);margin-top:16px;padding-top:14px}
-.sync-test h3{font-size:14px;margin:0 0 6px}.sync-test [role=status]{margin:8px 0 0}
+.side-link{margin-top:10px;padding:0 11px;font-size:12px;color:var(--muted)}.side-link:hover{text-decoration:underline}
+@media(max-width:760px){.side-link{display:none}}
+.doc main{margin:0 auto;max-width:720px;padding:32px 20px 56px}.doc h1{font-size:clamp(29px,4vw,40px);letter-spacing:-.05em;margin:12px 0 6px}.doc h2{font-size:19px;letter-spacing:-.03em;margin:28px 0 8px}
+.doc p,.doc li{font-size:15px;line-height:1.6}.doc p{margin:0 0 12px}.doc ul{padding-left:20px;margin:0 0 12px}.doc main a:not(.plain){color:var(--accent,#5032bc);text-decoration:underline}
 .settings label:has(#theme){margin:12px 0}
 :root[data-theme=ocean]{--bg:#eef8fa;--paper:#fff;--text:#102f3a;--muted:#466975;--line:#d5e9ed;--violet:#0c6d7e;--soft:#e2f1f2}
 :root[data-theme=ocean] .hero{background:linear-gradient(120deg,#13455a,#0a8794)}

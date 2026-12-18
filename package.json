@@ -1,0 +1,12 @@
+{
+  "name": "folio-money-manager",
+  "private": true,
+  "type": "module",
+  "description": "Development scripts for Folio. The app itself has no dependencies or build step.",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "node --test \"tests/*.test.mjs\"",
+    "stamp": "node scripts/stamp-version.mjs",
+    "check": "node scripts/stamp-version.mjs --check && node --test \"tests/*.test.mjs\""
+  }
+}

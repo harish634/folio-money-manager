@@ -1,4 +1,4 @@
-import { categoryNames, csv, currencies, dateKey, drive, latest, pending, prefs, prepareGoogle, save, sync } from './ledger.js';
+import { categoryNames, csv, currencies, dateKey, drive, keepStorage, latest, pending, prefs, prepareGoogle, restore, save, sync } from './ledger.js';
 
 const main = document.querySelector('main');
 const editor = document.querySelector('#editor');
@@ -18,9 +18,13 @@ let editing;
 let toastTimer;
 let installEvent;
 let cloudError = '';
-let autoTestAt = 0;
-let autoTestStatus = '';
-let testTimer;
+// Upload changes this long after the last edit, so a burst of edits makes one Drive file.
+const syncDelay = 8000;
+const retryDelay = 5 * 60 * 1000;
+let syncTimer;
+let autoSyncAfter = 0;
+let updateWorker;
+let updateRequested = false;
 const lockDelay = 5 * 60 * 1000;
 let unlocked = false;
 let lastActivity = Date.now();
@@ -205,23 +209,21 @@ function settings() {
   const count = latest(pending()).length;
   const disabled = drive.busy || !client ? ' disabled' : '';
   return '<div class="settings"><section class="card"><div class="section-head"><h2>Google Drive</h2><span class="badge">' +
-    (drive.loaded ? 'History loaded' : email ? 'Linked' : 'Setup required') + '</span></div><p>' + (email ? 'Account ' + esc(email) + '<br>' : '') +
+    (drive.authorized ? 'Connected' : drive.saved ? 'History on device' : email ? 'Linked' : 'Setup required') + '</span></div><p>' + (email ? 'Account ' + esc(email) + '<br>' : '') +
     count + ' pending ' + (count === 1 ? 'change' : 'changes') + ' on this device.' + (last ? '<br>Last upload ' + new Date(last).toLocaleString() + '.' : '') +
-    '</p><p>Weekly sync runs while Folio is open, online and authorized. Open Drive history after reopening Folio to access archived entries.</p>' +
+    '</p><p>While Folio is open, online and connected to Google, it uploads changes a few seconds after you save them. Google connections last about an hour. After that, select Sync now to reconnect. ' +
+    'Synced history is also kept on this device, so it shows when you reopen Folio or go offline.</p>' +
     '<form id="drive-config"><label>Google OAuth web client ID<input name="client" maxlength="300" placeholder="…apps.googleusercontent.com" value="' +
     esc(client) + '"' + (prefs.read('owner') ? ' readonly' : '') + '></label>' + (prefs.read('owner') ? '' : '<button class="button">Save Drive setup</button>') +
     '</form><div class="actions"><button class="button primary" data-action="sync"' + disabled + '>' + (drive.busy ? 'Working…' : 'Sync now') +
-    '</button><button class="button" data-action="history"' + disabled + '>Open Drive history</button></div>' +
-    '<div class="sync-test"><h3>Test weekly sync</h3><p>Add a test transaction, then start a 20-second test. Keep Folio open and online. The test uploads your pending changes.</p>' +
-    '<button class="button" data-action="' + (autoTestAt ? 'cancel-test' : 'test-sync') + '"' +
-    (autoTestAt ? '' : disabled) + '>' + (autoTestAt ? 'Cancel test' : 'Start automatic sync test') + '</button>' +
-    (autoTestStatus ? '<p role="status">' + esc(autoTestStatus) + '</p>' : '') + '</div>' +
+    '</button><button class="button" data-action="history"' + disabled + '>Refresh from Drive</button></div>' +
     (cloudError ? '<p role="status" class="negative">' + esc(cloudError) + '</p>' : '') +
+    '<p><a class="plain" href="./privacy.html">Privacy policy</a> · What Folio stores and how to delete it.</p>' +
     '</section><section class="card"><div class="section-head"><h2>Preferences &amp; export</h2></div><label>Display and entry currency<select id="currency">' +
     options(currencies, currency()) + '</select></label><p>Each transaction keeps its original currency. The dashboard shows one currency at a time.</p>' +
     '<label>Theme<select id="theme">' + options(themes, prefs.read('theme', 'System')) + '</select></label><div class="actions">' +
     '<button class="button" data-action="csv-all">↓ Export all CSV</button><button class="button" data-action="json">↓ Export JSON</button></div>' +
-    '<p>Exports use your available journal. Load Drive history first when you need archived entries.</p><div class="actions"><button class="button" data-action="demo">' +
+    '<p>Exports include the history kept on this device. On a new device, select Refresh from Drive first.</p><div class="actions"><button class="button" data-action="demo">' +
     (isDemo() ? 'Exit sample mode' : 'Explore sample data') + '</button>' + (installEvent ? '<button class="button" data-action="install">Install app</button>' : '') +
     '</div><p>To install manually, use Add to Home Screen or Install in your mobile browser menu.</p></section>' +
     '<section class="card"><div class="section-head"><h2>Privacy lock</h2><span class="badge">' + (lockEnabled() ? 'On' : 'Off') + '</span></div>' +
@@ -258,12 +260,13 @@ function render() {
     if (link.dataset.page === current) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   });
-  document.querySelector('#side-status').textContent = drive.loaded ? 'History loaded' : prefs.read('owner') ? 'History on Drive' : 'Local journal ready';
+  document.querySelector('#side-status').textContent = drive.authorized ? 'Connected' : drive.saved ? 'History on this device' : prefs.read('owner') ? 'History on Drive' : 'Local journal ready';
   const rows = rowsForView();
   const period = periodRows(rows);
-  const notice = isDemo() ? '<div class="notice"><span><strong>Sample data</strong> · Explore with example transactions</span><button data-action="demo">Exit sample mode</button></div>' :
-    prefs.read('owner') && !drive.loaded && current !== 'settings' ? '<div class="notice"><span>Archived transactions are on Google Drive.</span><button data-action="history">Open Drive history</button></div>' :
-    !isDemo() && prefs.read('client') && drive.due && pending().length && current !== 'settings' ? '<div class="notice"><span>Your weekly Drive sync is due.</span><button data-action="sync">Sync now</button></div>' : '';
+  const notice = updateWorker ? '<div class="notice"><span>A new version of Folio is ready.</span><button data-action="update">Reload</button></div>' :
+    isDemo() ? '<div class="notice"><span><strong>Sample data</strong> · Explore with example transactions</span><button data-action="demo">Exit sample mode</button></div>' :
+    prefs.read('owner') && !drive.available && current !== 'settings' ? '<div class="notice"><span>Your synced transactions are on Google Drive.</span><button data-action="history">Load Drive history</button></div>' :
+    prefs.read('client') && drive.due && current !== 'settings' ? '<div class="notice"><span>Some changes are saved only on this device.</span><button data-action="sync">Sync now</button></div>' : '';
   main.innerHTML = top(current, rows) + notice + ({ overview: () => overview(rows, period), transactions: () => transactions(period),
     categories: () => categoryPage(period), settings })[current]();
   renderResults(period);
@@ -304,55 +307,53 @@ function exportFile(content, extension, mime) {
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
-async function runSync(mode, testDue = false) {
-  if (locked() || drive.busy || (mode === 'auto' && (!drive.authorized || (!drive.due && !testDue) || !pending().length || document.hidden))) return false;
+// Re-render after background work, unless the user is typing on the page.
+function renderUnlessTyping() {
+  const active = document.activeElement;
+  if (main.contains(active) && active.matches('input, select, textarea')) return;
+  render();
+}
+let lastEdit = 0;
+async function runSync(mode) {
+  if (locked() || drive.busy) return false;
+  if (mode === 'auto' && (!drive.authorized || !pending().length || document.hidden ||
+    Date.now() < autoSyncAfter || Date.now() - lastEdit < syncDelay)) return false;
   if (!navigator.onLine) {
     if (mode !== 'auto') toast('Connect to the internet to access Google Drive.');
     return false;
   }
   cloudError = '';
-  const result = sync(mode, { testDue });
+  const result = sync(mode);
   if (mode !== 'auto') {
     prefs.write('demo', 'no');
     render();
   }
   try {
     const message = await result;
+    autoSyncAfter = 0;
     if (message || mode === 'history') toast(message ?? 'Drive history loaded.');
     return mode === 'history' ? drive.loaded : Boolean(message);
   } catch (error) {
     cloudError = error.message;
+    // Retry background uploads after a pause instead of every half minute.
+    if (mode === 'auto') autoSyncAfter = Date.now() + retryDelay;
     toast(cloudError);
     return false;
   } finally {
-    render();
+    if (mode === 'auto') renderUnlessTyping();
+    else render();
   }
 }
 async function checkSchedule() {
   if (document.hidden || locked()) return;
-  if (autoTestAt) {
-    if (Date.now() < autoTestAt || drive.busy || !navigator.onLine) return;
-    autoTestAt = 0;
-    autoTestStatus = 'Automatic sync is running…';
-    render();
-    const hasPending = pending().length > 0;
-    const success = await runSync('auto', true);
-    autoTestStatus = success ? 'Automatic sync test passed. Check that your pending count is zero.' :
-      hasPending ? 'Automatic sync test failed. ' + (cloudError || 'Reconnect Google Drive and try again.') :
-      'There were no pending changes. Add a test transaction and try again.';
-    render();
-    return;
-  }
   await runSync('auto');
 }
-async function startSyncTest() {
-  if (!pending().length) { toast('Add a test transaction before starting the timer.'); return; }
-  if (!drive.authorized && !await runSync('history')) return;
-  autoTestAt = Date.now() + 20000;
-  autoTestStatus = 'Test scheduled for ' + new Date(autoTestAt).toLocaleTimeString() + '. Keep Folio open.';
-  clearTimeout(testTimer);
-  testTimer = setTimeout(checkSchedule, 20000);
-  render();
+// Upload soon after an edit while Google access is still valid.
+function scheduleSync() {
+  lastEdit = Date.now();
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(checkSchedule, syncDelay);
+  keepStorage();
 }
 main.addEventListener('click', async event => {
   const button = event.target.closest('button');
@@ -383,18 +384,16 @@ main.addEventListener('click', async event => {
       break;
     case 'history': await runSync('history'); break;
     case 'sync': await runSync('manual'); break;
-    case 'test-sync': await startSyncTest(); break;
-    case 'cancel-test':
-      autoTestAt = 0;
-      clearTimeout(testTimer);
-      autoTestStatus = 'Automatic sync test canceled.';
-      render();
+    case 'update':
+      updateRequested = true;
+      if (updateWorker?.state === 'activated') location.reload();
+      else updateWorker?.postMessage('skip-waiting');
       break;
     case 'lock': lockApp(); break;
     case 'csv-filtered':
     case 'csv-all':
     case 'json': {
-      if (prefs.read('owner') && !drive.loaded && !isDemo() && !confirm('Drive history has not been loaded. Export the entries currently available?')) return;
+      if (prefs.read('owner') && !drive.available && !isDemo() && !confirm('Drive history has not been loaded. Export the entries currently available?')) return;
       const rows = button.dataset.action === 'csv-filtered' ? filtered(periodRows(rowsForView())) : allReal();
       if (!rows.length) { toast('There are no transactions to export.'); break; }
       if (button.dataset.action === 'json') exportFile(JSON.stringify({ schema: 1, transactions: rows }, null, 2), 'json', 'application/json');
@@ -489,6 +488,7 @@ document.querySelector('#delete-entry').addEventListener('click', () => {
   if (!editing || !confirm('Delete this transaction?')) return;
   try {
     save({ deleted: true }, editing);
+    scheduleSync();
     editor.close();
     render();
     toast('Transaction deleted.');
@@ -503,6 +503,7 @@ form.addEventListener('submit', event => {
   if (!fields.description) { toast('Enter a description.'); return; }
   try {
     save(fields, editing);
+    scheduleSync();
     prefs.write('demo', 'no');
     query = typeFilter = categoryFilter = '';
     editor.close();
@@ -511,13 +512,15 @@ form.addEventListener('submit', event => {
   } catch (error) { toast(error.message || 'Could not save to this device.'); }
 });
 window.addEventListener('hashchange', () => { render(); window.scrollTo(0, 0); if (page() === 'settings' && prefs.read('client')) prepareGoogle(); });
-window.addEventListener('storage', event => {
+window.addEventListener('storage', async event => {
   if (!prefs.owns(event.key)) return;
   if (event.key.endsWith(':privacyLock')) {
     unlocked = false;
     if (lockEnabled()) lockApp();
   }
   applyTheme();
+  // Another tab may have uploaded changes and kept them in this device's history.
+  if (event.newValue === null) await restore();
   render();
 });
 for (const type of ['pointerdown', 'keydown']) {
@@ -542,6 +545,35 @@ setInterval(() => {
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
 applyTheme();
 if (prefs.read('client') && navigator.onLine) prepareGoogle();
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(error => console.warn('Offline setup:', error));
-render();
+// Offer a reload when a new version has downloaded, instead of waiting for every window to close.
+function watchForUpdates(registration) {
+  const offer = worker => {
+    if (!worker || !navigator.serviceWorker.controller) return;
+    updateWorker = worker;
+    renderUnlessTyping();
+  };
+  offer(registration.waiting);
+  registration.addEventListener('updatefound', () => {
+    const worker = registration.installing;
+    worker?.addEventListener('statechange', () => { if (worker.state === 'installed') offer(worker); });
+  });
+  let lastCheck = Date.now();
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden || Date.now() - lastCheck < 30 * 60 * 1000) return;
+    lastCheck = Date.now();
+    registration.update().catch(() => {});
+  });
+}
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('./sw.js').then(watchForUpdates).catch(error => console.warn('Offline setup:', error));
+  let reloading = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!updateRequested || reloading) return;
+    reloading = true;
+    location.reload();
+  });
+}
+// Show the history kept on this device. If storage is slow, show the page anyway.
+const slowStorage = setTimeout(render, 1500);
+restore().finally(() => { clearTimeout(slowStorage); render(); });
 

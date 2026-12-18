@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en" data-theme="system">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="description" content="How Folio Money Manager handles your data.">
+  <link rel="icon" href="./icon-192.png">
+  <link rel="stylesheet" href="./styles.css">
+  <title>Privacy policy — Folio</title>
+</head>
+<body class="doc">
+  <main>
+    <p><a class="plain" href="./">‹ Back to Folio</a></p>
+    <h1>Privacy policy</h1>
+    <p class="muted">Folio Money Manager · Effective 18 December 2026</p>
+
+    <p>Folio is a personal spending journal that runs in your browser. Folio has no server of its own. Your entries stay on your device and, if you connect it, in your own Google Drive.</p>
+
+    <h2>What Folio stores on your device</h2>
+    <ul>
+      <li>Transactions you enter: type, description, amount, currency, date, category and note.</li>
+      <li>A copy of your synced history, so it shows when you reopen Folio or go offline.</li>
+      <li>Settings: currency, theme, your Google OAuth client ID, the email address and account ID of the linked Google account, and the time of the last upload.</li>
+      <li>If you turn on the privacy lock: a salted hash used to check your passphrase. Folio doesn't store the passphrase itself.</li>
+    </ul>
+    <p>This data stays in your browser's storage for this site. Folio doesn't encrypt it. Anyone who can use your unlocked device and browser profile can read it.</p>
+
+    <h2>What Folio stores in your Google Drive</h2>
+    <p>When you connect Google Drive, Folio asks for one permission: to see, create and delete its own files in a hidden app-data folder in your Drive. With that permission, Folio can't see or change any of your other Drive files.</p>
+    <p>Folio uploads your transactions and edits to that folder, reads them back to show your history on your devices, and merges older uploads into one file now and then. Folio also reads your Google account's email address and account ID, to make sure each device uses the same account.</p>
+    <p>Google's access token stays in the app's memory only and is discarded when you close Folio.</p>
+
+    <h2>What Folio doesn't do</h2>
+    <ul>
+      <li>Folio doesn't send your data to the app's developer or to any server other than Google Drive.</li>
+      <li>Folio has no analytics, advertising or tracking, and sets no cookies.</li>
+      <li>Folio doesn't sell, share or transfer your data.</li>
+    </ul>
+    <p>Folio's use and transfer of information received from Google APIs adheres to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements.</p>
+
+    <h2>Services involved</h2>
+    <p>Folio is served by GitHub Pages, which receives standard request details such as your IP address when you load the app. See the <a href="https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement">GitHub privacy statement</a>. Google sign-in and Google Drive are provided by Google under the <a href="https://policies.google.com/privacy">Google privacy policy</a>.</p>
+
+    <h2>Deleting your data</h2>
+    <ul>
+      <li><strong>On this device:</strong> delete individual transactions in Folio, or clear this site's data in your browser settings. Clearing site data removes changes that haven't been uploaded yet, so sync first.</li>
+      <li><strong>In Google Drive:</strong> open Google Drive on the web, go to Settings, then Manage apps. Find Folio, open Options and select Delete hidden app data.</li>
+      <li><strong>Google access:</strong> remove Folio under <a href="https://myaccount.google.com/connections">Third-party apps &amp; services</a> in your Google Account.</li>
+    </ul>
+
+    <h2>Changes and contact</h2>
+    <p>Changes to this policy are published on this page and in the app's <a href="https://github.com/harish634/folio-money-manager">source repository</a>. For questions, open an issue in that repository.</p>
+  </main>
+</body>
+</html>
