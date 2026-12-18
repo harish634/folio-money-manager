@@ -15,10 +15,11 @@
 /sw.js
   Cache-Control: no-cache
 
-/privacy.html
+# Cloudflare serves privacy.html and terms.html at /privacy and /terms.
+/privacy
   ! Content-Security-Policy
   Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
 
-/terms.html
+/terms
   ! Content-Security-Policy
   Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
