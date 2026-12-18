@@ -1,21 +1,23 @@
+import { config } from './config.js';
 import { browserStore } from './store.js';
+import {
+  createKeyring, isKeyring, isSealed, openWithPassphrase, openWithRecoveryCode, seal, unseal, withPassphrase, withRecoveryCode
+} from './vault.js';
 
 const prefix = 'folio-v1:' + new URL('./', import.meta.url).pathname + ':';
 const operation = 'operation:';
 const day = 24 * 60 * 60 * 1000;
-// Merge Drive history into one file once it holds more files than this.
-const compactAfter = 30;
-const scope = 'https://www.googleapis.com/auth/drive.appdata';
-const api = 'https://www.googleapis.com';
-function read(key, fallback = '') {
-  const stored = localStorage.getItem(prefix + key);
-  if (stored !== null) return stored;
-  if (key === 'client' && location.origin === 'https://harish634.github.io') {
-    return document.querySelector('meta[name="folio-google-client-id"]')?.content ?? fallback;
-  }
-  return fallback;
-}
+// Firestore allows 500 writes per commit. Smaller commits keep each request quick.
+const commitSize = 200;
+const pageSize = 500;
+// Longest stored entry the Firestore rules accept, in characters.
+const payloadLimit = 4096;
+const identityApi = 'https://identitytoolkit.googleapis.com/v1/';
+const tokenApi = 'https://securetoken.googleapis.com/v1/token';
+const driveScope = 'https://www.googleapis.com/auth/drive.appdata';
+const read = (key, fallback = '') => localStorage.getItem(prefix + key) ?? fallback;
 const write = (key, value) => localStorage.setItem(prefix + key, value);
+const forget = key => localStorage.removeItem(prefix + key);
 const categories = {
   expense: ['Food & groceries', 'Shopping', 'Home & bills', 'Transport', 'Entertainment', 'Health', 'Travel', 'Other'],
   income: ['Salary', 'Freelance', 'Interest', 'Gifts', 'Other income']
@@ -32,84 +34,371 @@ export function latest(records) {
   }
   return [...merged.values()];
 }
+const shortText = (value, limit) => typeof value === 'string' && value.length <= limit;
 function valid(row) {
-  return row && typeof row.id === 'string' && typeof row.version === 'string' && Number.isFinite(row.updated) &&
+  return Boolean(row) && shortText(row.id, 64) && row.id.length > 0 && shortText(row.version, 64) && row.version.length > 0 && Number.isSafeInteger(row.updated) &&
     (row.deleted === true || (['income', 'expense'].includes(row.type) && currencies.includes(row.currency) &&
       Number.isSafeInteger(row.amount) && row.amount > 0 && /^\d{4}-\d{2}-\d{2}$/.test(row.date) &&
-      ['description', 'category', 'note'].every(key => typeof row[key] === 'string')));
+      shortText(row.description, 100) && shortText(row.category, 60) && shortText(row.note, 240)));
 }
-export function pending() {
-  const rows = [];
-  for (const key of Object.keys(localStorage)) {
-    if (!key.startsWith(prefix + operation)) continue;
-    const row = JSON.parse(localStorage.getItem(key));
-    if (valid(row)) rows.push(row);
-  }
-  return rows;
+function folioError(message, code) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
 }
-export function save(fields, previous) {
-  const version = crypto.randomUUID();
-  const row = { ...fields, id: previous?.id ?? version, version, updated: Math.max(Date.now(), (previous?.updated ?? 0) + 1) };
-  if (!valid(row)) throw new Error('Check the amount, date and transaction details.');
-  write(operation + version, JSON.stringify(row));
-}
-let token = '';
-let expires = 0;
-let owner = '';
-let archive = [];
+const passphraseNeeded = () => folioError('Your journal is encrypted. Enter your Folio passphrase to open it on this device.', 'passphrase');
+const signInNeeded = () => folioError('Sign in again to sync your journal.', 'signed-out');
+
+let store = browserStore(prefix);
+let restoring = Promise.resolve(false);
+// Decrypted copies, held in memory only while Folio is open and unlocked.
+let pendingRows = new Map();
+// The account's entries, as last read from Firestore: id → row.
+let synced = new Map();
+// Whether the account's copy of each entry is encrypted: id → boolean.
+let sealedRemote = new Map();
+// Firestore time from which the next sync reads changes.
+let cursor = '';
 let loaded = false;
 let saved = false;
 let busy = false;
-let store = browserStore(prefix);
-let restoring = Promise.resolve(false);
-const fileCache = new Map();
-export const drive = {
-  get archive() { return archive; },
-  // History was read from Google Drive during this session.
+let lockRequested = false;
+let dataKey = null;
+// An encrypted journal in the account that this device has not opened yet.
+let accountKeyring = null;
+// The keyring stored in the account at the last sync, or null.
+let remoteKeyring = null;
+let idToken = '';
+let idTokenExpires = 0;
+let expired = false;
+
+function localKeyring() {
+  try {
+    const keyring = JSON.parse(read('keyring') || 'null');
+    return isKeyring(keyring) && !keyring.disabled ? keyring : null;
+  } catch {
+    return null;
+  }
+}
+// The signed-in account: { uid, email, name, refreshToken }. The short-lived ID token stays in memory.
+function session() {
+  try {
+    const value = JSON.parse(read('session') || 'null');
+    return value?.uid && value.refreshToken ? value : null;
+  } catch {
+    return null;
+  }
+}
+export const account = {
+  // This copy of Folio has a Firebase project to sign in to.
+  get configured() { return Boolean(config.firebaseApiKey && config.firebaseProjectId && config.googleClientId); },
+  get signedIn() { return Boolean(session()); },
+  get user() {
+    const current = session();
+    return current ? { uid: current.uid, email: current.email, name: current.name } : null;
+  },
+  // The device holds an account's journal, but its sign-in has ended.
+  get expired() { return expired || (Boolean(read('uid')) && !session()); },
+  // The person chose to use Folio without an account.
+  get guest() { return read('guest') === 'yes'; },
+  get history() { return [...synced.values()]; },
+  // The journal was read from the account during this session.
   get loaded() { return loaded; },
-  // History from an earlier session is kept on this device.
+  // The account's journal from an earlier session is kept on this device.
   get saved() { return saved; },
-  get available() { return loaded || saved; },
   get busy() { return busy; },
-  get authorized() { return Boolean(token) && Date.now() < expires; },
-  // A change has waited more than a day to reach Google Drive.
+  // The privacy lock encrypts this device's journal.
+  get encrypted() { return Boolean(localKeyring()); },
+  // The account's journal is encrypted and this device needs the passphrase to open it.
+  get joinable() { return Boolean(accountKeyring); },
+  // A change has waited more than a day to reach the account.
   get due() {
     const rows = pending();
     return rows.length > 0 && Date.now() - Math.min(...rows.map(row => row.updated)) >= day;
   }
 };
+export function useGuestMode(on) {
+  if (on) write('guest', 'yes');
+  else forget('guest');
+}
 // Replaces the on-device store, for tests.
 export function useStore(next) { store = next; }
-// Loads the Drive history kept on this device. Safe to call again to pick up
-// uploads made by another tab.
+
+export function pending() {
+  return [...pendingRows.values()];
+}
+// Reads this device's unsynced changes, decrypting them while Folio is unlocked.
+export async function loadPending() {
+  const next = new Map();
+  for (const key of Object.keys(localStorage)) {
+    if (!key.startsWith(prefix + operation)) continue;
+    try {
+      let row = JSON.parse(localStorage.getItem(key));
+      if (isSealed(row)) {
+        if (!dataKey) continue;
+        row = await unseal(dataKey, row);
+      }
+      if (valid(row)) next.set(row.version, row);
+    } catch (error) {
+      console.warn('Folio skipped a change it could not read:', error);
+    }
+  }
+  pendingRows = next;
+}
+async function storeChange(row) {
+  write(operation + row.version, JSON.stringify(dataKey ? await seal(dataKey, row) : row));
+  pendingRows.set(row.version, row);
+}
+function dropChange(version) {
+  forget(operation + version);
+  pendingRows.delete(version);
+}
+// Stores pending changes again so they match the lock setting.
+async function rewritePending() {
+  for (const row of pending()) await storeChange(row);
+}
+function needsUnlock() {
+  if (localKeyring() && !dataKey) throw new Error('Unlock Folio first.');
+}
+export async function save(fields, previous) {
+  needsUnlock();
+  const version = crypto.randomUUID();
+  const row = { ...fields, id: previous?.id ?? version, version, updated: Math.max(Date.now(), (previous?.updated ?? 0) + 1) };
+  if (!valid(row)) throw new Error('Check the amount, date and transaction details.');
+  await storeChange(row);
+}
+
+const importFields = ['id', 'version', 'updated', 'type', 'description', 'amount', 'currency', 'date', 'category', 'note'];
+// Adds rows to the journal as pending changes. Entries already in the journal,
+// or with a newer edit in it, are skipped, so importing twice is safe.
+async function importRows(rows) {
+  needsUnlock();
+  const current = new Map(latest([...synced.values(), ...pending()]).map(row => [row.id, row]));
+  const result = { added: 0, skipped: 0, invalid: 0 };
+  for (const source of rows) {
+    const row = {};
+    for (const key of importFields) if (source && typeof source === 'object' && Object.hasOwn(source, key)) row[key] = source[key];
+    if (source?.deleted === true) row.deleted = true;
+    if (typeof row.id !== 'string' || !row.id) row.id = crypto.randomUUID();
+    if (typeof row.version !== 'string' || !row.version) row.version = crypto.randomUUID();
+    if (!Number.isSafeInteger(row.updated)) row.updated = Date.now();
+    if (!row.deleted) row.note ??= '';
+    if (!valid(row)) {
+      result.invalid++;
+      continue;
+    }
+    const existing = current.get(row.id);
+    if (existing && (existing.version === row.version || existing.updated >= row.updated)) {
+      result.skipped++;
+      continue;
+    }
+    try {
+      await storeChange(row);
+    } catch {
+      throw new Error('Imported ' + result.added + ' transactions before this device ran out of storage. Sync, then import the file again.');
+    }
+    current.set(row.id, row);
+    result.added++;
+  }
+  return result;
+}
+// Adds transactions from a Folio JSON export.
+export async function importBackup(text) {
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error('This file is not a Folio JSON export.');
+  }
+  const rows = Array.isArray(data) ? data : data?.transactions;
+  if (!Array.isArray(rows)) throw new Error('This file is not a Folio JSON export.');
+  return importRows(rows.filter(row => row?.deleted !== true));
+}
+// Versions of Folio before accounts kept Google Drive history on the device.
+// Moves it into pending changes, so it reaches the account at the next sync.
+export async function migrateLegacy() {
+  if (localKeyring() && !dataKey) return 0;
+  let entries;
+  try {
+    entries = await store.entries();
+  } catch {
+    return 0;
+  }
+  const files = entries.filter(([key]) => key.startsWith('file:'));
+  const meta = entries.find(([key]) => key === 'meta')?.[1];
+  const legacyMeta = Boolean(meta) && !('uid' in meta);
+  if (!files.length && !legacyMeta) return 0;
+  const batch = raw => Array.isArray(raw) ? raw : raw?.schema === 1 && Array.isArray(raw.records) ? raw.records : [];
+  let result;
+  try {
+    result = await importRows(latest(files.flatMap(([, raw]) => batch(raw)).filter(valid)));
+  } catch (error) {
+    console.warn('Folio will move its earlier Drive history later:', error);
+    return 0;
+  }
+  await store.write([], [...files.map(([key]) => key), ...(legacyMeta ? ['meta'] : [])]);
+  ['owner', 'email', 'client'].forEach(forget);
+  return result.added;
+}
+
+// Loads the account's journal kept on this device.
 export function restore() {
   restoring = (async () => {
     try {
+      const uid = session()?.uid ?? read('uid');
+      if (!uid || (localKeyring() && !dataKey)) return false;
       const entries = await store.entries();
       const meta = entries.find(([key]) => key === 'meta')?.[1];
-      if (!meta?.owner || meta.owner !== read('owner') || (owner && owner !== meta.owner)) return false;
-      owner = meta.owner;
-      for (const [key, records] of entries) {
-        if (key.startsWith('file:') && Array.isArray(records) && records.every(valid)) fileCache.set(key.slice(5), records);
+      if (meta?.uid !== uid) return false;
+      const rows = new Map();
+      const remote = new Map();
+      let complete = true;
+      for (const [key, value] of entries) {
+        if (!key.startsWith('entry:')) continue;
+        try {
+          const row = isSealed(value.raw) ? await unseal(dataKey, value.raw) : value.raw;
+          if (!valid(row)) throw new Error('Not a Folio entry.');
+          rows.set(row.id, row);
+          remote.set(row.id, value.sealed === true);
+        } catch (error) {
+          complete = false;
+          console.warn('Folio skipped an entry kept on this device:', error);
+        }
       }
-      archive = latest([...fileCache.values()].flat());
+      synced = rows;
+      sealedRemote = remote;
+      // Read everything again at the next sync if part of the copy is unreadable.
+      cursor = complete ? meta.cursor ?? '' : '';
       saved = true;
       return true;
     } catch (error) {
-      console.warn('Folio could not read the history kept on this device:', error);
+      console.warn('Folio could not read the journal kept on this device:', error);
       return false;
     }
   })();
   return restoring;
 }
-async function remember({ files = [], forget = [], reset = false }) {
+// Keeps account entries on this device: 'entry:<id>' → { raw, sealed }. raw is
+// encrypted while the lock is on; sealed says whether the account's copy is.
+async function cacheEntries(rows) {
+  if (!read('uid')) return;
   try {
-    await store.write([...files.map(id => ['file:' + id, fileCache.get(id)]), ['meta', { owner }]], forget.map(id => 'file:' + id), reset);
+    const puts = [];
+    for (const row of rows) puts.push(['entry:' + row.id, { raw: dataKey ? await seal(dataKey, row) : row, sealed: sealedRemote.get(row.id) === true }]);
+    puts.push(['meta', { uid: read('uid'), cursor }]);
+    await store.write(puts);
     saved = true;
   } catch (error) {
-    console.warn('Folio could not keep Drive history on this device:', error);
+    console.warn('Folio could not keep your journal on this device:', error);
   }
 }
+
+// Clears decrypted data from memory. Waits for a running sync to finish first.
+export function lock() {
+  if (busy) {
+    lockRequested = true;
+    return;
+  }
+  dataKey = null;
+  pendingRows = new Map();
+  synced = new Map();
+  sealedRemote = new Map();
+  loaded = false;
+  saved = false;
+}
+export async function unlock(passphrase) {
+  const key = await openWithPassphrase(localKeyring(), passphrase);
+  // A lock asked for during a sync that is still running no longer applies.
+  lockRequested = false;
+  dataKey = key;
+  await loadPending();
+  await restore();
+}
+// Makes a keyring this device's lock and re-stores the device's copy encrypted.
+// The next sync encrypts the account's copy.
+async function adopt(keyring, key) {
+  lockRequested = false;
+  await loadPending();
+  write('keyring', JSON.stringify(keyring));
+  forget('privacyLock');
+  accountKeyring = null;
+  dataKey = key;
+  await rewritePending();
+  await cacheEntries([...synced.values()]);
+}
+// Turns on encryption with a new passphrase. Returns the recovery key to show once.
+export async function enableEncryption(passphrase) {
+  if (localKeyring()) throw new Error('The privacy lock is already on.');
+  if (accountKeyring) throw passphraseNeeded();
+  const { keyring, dataKey: key, recoveryCode } = await createKeyring(passphrase);
+  await adopt(keyring, key);
+  return recoveryCode;
+}
+// Opens the account's encrypted journal on this device.
+export async function joinWithPassphrase(passphrase) {
+  if (!accountKeyring) throw new Error('There is no encrypted journal to open.');
+  const keyring = accountKeyring;
+  await adopt(keyring, await openWithPassphrase(keyring, passphrase));
+}
+// Opens the journal with the recovery key and sets a new passphrase.
+export async function recoverWithCode(code, passphrase) {
+  const keyring = localKeyring() ?? accountKeyring;
+  if (!keyring) throw new Error('The privacy lock is off.');
+  const key = await openWithRecoveryCode(keyring, code);
+  const next = await withPassphrase(keyring, key, passphrase);
+  if (localKeyring()) {
+    write('keyring', JSON.stringify(next));
+    lockRequested = false;
+    dataKey = key;
+    await loadPending();
+    await restore();
+  } else {
+    await adopt(next, key);
+  }
+}
+export async function changePassphrase(current, next) {
+  const keyring = localKeyring();
+  const key = await openWithPassphrase(keyring, current);
+  write('keyring', JSON.stringify(await withPassphrase(keyring, key, next)));
+}
+export async function replaceRecoveryCode(passphrase) {
+  const keyring = localKeyring();
+  const { keyring: next, recoveryCode } = await withRecoveryCode(keyring, await openWithPassphrase(keyring, passphrase));
+  write('keyring', JSON.stringify(next));
+  return recoveryCode;
+}
+// Turns encryption off. For a signed-in device, rewrites the account's journal
+// unencrypted first, then tells other devices the lock is off.
+export async function disableEncryption(passphrase) {
+  const keyring = localKeyring();
+  if (!keyring) return;
+  if (busy) throw new Error('Folio is syncing. Try again in a moment.');
+  await openWithPassphrase(keyring, passphrase);
+  busy = true;
+  try {
+    if (session()) {
+      let conflict = false;
+      try {
+        await pull();
+      } catch (error) {
+        // The account uses another device's lock. Only this device's copy needs to change.
+        if (error.code !== 'conflict') throw error;
+        conflict = true;
+      }
+      if (!conflict) {
+        await rewriteRemote(null);
+        if (remoteKeyring?.id === keyring.id) await putKeyring({ schema: 1, id: keyring.id, updated: Date.now(), disabled: true });
+      }
+    }
+    forget('keyring');
+    dataKey = null;
+    await rewritePending();
+    await cacheEntries([...synced.values()]);
+  } finally {
+    finish();
+  }
+}
+
 let persistAsked = false;
 // Asks the browser not to clear Folio's storage when the device runs low on space.
 export async function keepStorage() {
@@ -122,167 +411,359 @@ export async function keepStorage() {
   }
 }
 let gisLoading;
+// Loads Google Identity Services, used for the sign-in button and Drive import.
 export function prepareGoogle() {
-  if (window.google?.accounts?.oauth2 || gisLoading) return;
-  const script = document.createElement('script');
-  script.src = 'https://accounts.google.com/gsi/client';
-  script.async = true;
-  script.onerror = () => { gisLoading = false; script.remove(); };
-  gisLoading = true;
-  document.head.append(script);
+  if (window.google?.accounts?.id) return Promise.resolve();
+  gisLoading ??= new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = 'https://accounts.google.com/gsi/client';
+    script.async = true;
+    script.onload = resolve;
+    script.onerror = () => {
+      gisLoading = undefined;
+      script.remove();
+      reject(new Error('Google sign-in could not load. Check your connection and try again.'));
+    };
+    document.head.append(script);
+  });
+  return gisLoading;
 }
-export function authorize() {
-  const oauth = window.google?.accounts?.oauth2;
-  if (!oauth) {
-    prepareGoogle();
-    return Promise.reject(new Error('Google sign-in is loading. Check your connection and try again.'));
+
+const authErrors = {
+  TOKEN_EXPIRED: 'Your sign-in has ended. Sign in again to sync your journal.',
+  INVALID_REFRESH_TOKEN: 'Your sign-in has ended. Sign in again to sync your journal.',
+  USER_NOT_FOUND: 'This account no longer exists.',
+  USER_DISABLED: 'This account has been disabled.',
+  OPERATION_NOT_ALLOWED: 'Google sign-in is not turned on for this copy of Folio.',
+  INVALID_IDP_RESPONSE: 'Google sign-in could not be confirmed. Try again.',
+  CREDENTIAL_TOO_OLD_LOGIN_AGAIN: 'For your security, sign in again to confirm.'
+};
+const endedSession = ['TOKEN_EXPIRED', 'INVALID_REFRESH_TOKEN', 'USER_NOT_FOUND', 'USER_DISABLED'];
+async function authRequest(url, body, form = false) {
+  const response = await fetch(url + '?key=' + encodeURIComponent(config.firebaseApiKey), {
+    method: 'POST', cache: 'no-store', signal: AbortSignal.timeout(20000),
+    headers: { 'Content-Type': form ? 'application/x-www-form-urlencoded' : 'application/json' },
+    body: form ? new URLSearchParams(body) : JSON.stringify(body)
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const code = String(data?.error?.message ?? '').split(/[ :]/)[0];
+    throw folioError(authErrors[code] ?? 'Sign-in failed' + (code ? ' (' + code + ')' : '') + '. Try again.', code || 'auth');
   }
-  return new Promise((resolve, reject) => {
-    const client = oauth.initTokenClient({
-      client_id: read('client').trim(),
-      scope,
-      login_hint: read('email') || undefined,
-      callback(response) {
-        if (!response.access_token || !oauth.hasGrantedAllScopes(response, scope)) {
-          reject(new Error('Google Drive access was declined or could not be granted.'));
-          return;
-        }
-        token = response.access_token;
-        expires = Date.now() + Math.max(0, Number(response.expires_in) - 30) * 1000;
-        resolve();
-      },
-      error_callback() { reject(new Error('Google sign-in was closed or blocked. Allow the sign-in popup and try again.')); }
-    });
-    client.requestAccessToken({ prompt: read('owner') ? '' : 'select_account' });
-  });
+  return data;
 }
-async function request(path, options = {}) {
-  const response = await fetch(api + path, {
-    ...options, cache: 'no-store', signal: AbortSignal.timeout(20000),
-    headers: { ...options.headers, Authorization: 'Bearer ' + token }
+// Exchanges a Google ID token from the sign-in button for a Firebase session.
+async function firebaseSignIn(credential) {
+  if (!account.configured) throw new Error('Accounts are not set up on this copy of Folio.');
+  const data = await authRequest(identityApi + 'accounts:signInWithIdp', {
+    postBody: new URLSearchParams({ id_token: credential, providerId: 'google.com' }).toString(),
+    requestUri: globalThis.location?.origin ?? 'http://localhost', returnSecureToken: true, returnIdpCredential: true
   });
+  idToken = data.idToken;
+  idTokenExpires = Date.now() + Math.max(0, Number(data.expiresIn) - 60) * 1000;
+  return data;
+}
+export async function signIn(credential) {
+  const previous = read('uid');
+  const data = await firebaseSignIn(credential);
+  if (previous && previous !== data.localId) {
+    idToken = '';
+    throw folioError('This device has another account\'s journal. Sign in with that account, or sign out first.', 'other-account');
+  }
+  write('uid', data.localId);
+  write('session', JSON.stringify({ uid: data.localId, email: data.email ?? '', name: data.displayName ?? '', refreshToken: data.refreshToken }));
+  forget('guest');
+  expired = false;
+  if (previous !== data.localId && !(localKeyring() && !dataKey)) await restore();
+  return account.user;
+}
+async function token() {
+  if (idToken && Date.now() < idTokenExpires) return idToken;
+  const current = session();
+  if (!current) throw signInNeeded();
+  try {
+    const data = await authRequest(tokenApi, { grant_type: 'refresh_token', refresh_token: current.refreshToken }, true);
+    if (data.user_id !== current.uid) throw signInNeeded();
+    idToken = data.id_token;
+    idTokenExpires = Date.now() + Math.max(0, Number(data.expires_in) - 60) * 1000;
+    if (data.refresh_token && data.refresh_token !== current.refreshToken) write('session', JSON.stringify({ ...current, refreshToken: data.refresh_token }));
+    return idToken;
+  } catch (error) {
+    if (endedSession.includes(error.code) || error.code === 'signed-out') {
+      forget('session');
+      idToken = '';
+      expired = true;
+    }
+    throw error;
+  }
+}
+const documents = () => 'projects/' + config.firebaseProjectId + '/databases/(default)/documents';
+const userPath = () => documents() + '/users/' + read('uid');
+async function firestore(method, path, body, retried = false) {
+  const response = await fetch('https://firestore.googleapis.com/v1/' + path, {
+    method, cache: 'no-store', signal: AbortSignal.timeout(30000),
+    headers: { Authorization: 'Bearer ' + await token(), ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    body: body && JSON.stringify(body)
+  });
+  if (response.status === 404 && method === 'GET') return null;
   if (response.status === 401) {
-    token = '';
-    throw new Error('Google authorization expired. Reconnect Drive to continue.');
+    // The ID token was rejected early, for example after a clock change. Get a new one and try once more.
+    idToken = '';
+    if (!retried) return firestore(method, path, body, true);
+    throw new Error('Your sign-in needed refreshing. Sync again.');
   }
   if (!response.ok) {
-    const error = new Error('Google Drive returned an error (' + response.status + '). Pending changes stay on this device.');
+    const error = new Error(response.status === 429 ? 'Folio reached its free daily limit. Your changes are safe on this device and sync later.' :
+      response.status === 403 ? 'Your account refused this change. Sync again. If it keeps happening, check the Firestore rules.' :
+      'Folio could not reach your account (' + response.status + '). Your changes stay on this device.');
     error.status = response.status;
     throw error;
   }
-  return response.status === 204 ? null : response.json();
+  return response.json();
 }
-function download(id) {
-  return request('/drive/v3/files/' + encodeURIComponent(id) + '?alt=media');
-}
-async function refresh() {
-  const { user } = await request('/drive/v3/about?fields=user(permissionId,emailAddress)');
-  if (!user?.permissionId) throw new Error('Google Drive did not identify the signed-in account.');
-  if (read('owner') && read('owner') !== user.permissionId) {
-    token = '';
-    throw new Error('Choose the Google account already linked to this device.');
+const text = value => ({ stringValue: value });
+async function readKeyring() {
+  const doc = await firestore('GET', userPath() + '/meta/keyring');
+  if (!doc) return null;
+  try {
+    const value = JSON.parse(doc.fields?.payload?.stringValue);
+    if (isKeyring(value)) return value;
+  } catch {
+    // Reported below.
   }
-  const switched = owner !== user.permissionId;
-  if (switched) fileCache.clear();
-  owner = user.permissionId;
-  write('owner', owner);
-  write('email', user.emailAddress ?? '');
+  throw new Error('The privacy lock settings in your account could not be read.');
+}
+async function putKeyring(value) {
+  await firestore('PATCH', userPath() + '/meta/keyring', { fields: { payload: text(JSON.stringify(value)) } });
+  remoteKeyring = value;
+}
+// Compares the account's keyring with this device's, before any entry is read.
+// Returns true when another device turned the lock off.
+function reconcileKeyring() {
+  const remote = remoteKeyring;
+  const local = localKeyring();
+  if (!local) {
+    accountKeyring = remote && !remote.disabled ? remote : null;
+    if (accountKeyring) throw passphraseNeeded();
+    return false;
+  }
+  accountKeyring = null;
+  if (!remote) return false;
+  if (remote.id !== local.id) {
+    // A lock that was turned off earlier: this device's newer lock replaces it.
+    if (remote.disabled) return false;
+    throw folioError('Your account uses a different privacy lock passphrase. Turn off the lock on this device, then sync again.', 'conflict');
+  }
+  if (remote.updated <= local.updated) return false;
+  if (remote.disabled) return true;
+  // The passphrase or recovery key changed on another device. The data key is the same.
+  write('keyring', JSON.stringify(remote));
+  return false;
+}
+// Firestore reports times in microseconds but stores server times in milliseconds,
+// so reading again from the start of the last read's millisecond never misses a change.
+const toMillisecond = time => time.replace(/(\.\d{3})\d*Z$/, '$1Z');
+// Reads entries changed in the account since the last sync.
+async function pull() {
+  remoteKeyring = await readKeyring();
+  const disabledElsewhere = reconcileKeyring();
+  const changed = [];
+  let readTime = '';
+  let after;
+  for (;;) {
+    const query = {
+      from: [{ collectionId: 'entries' }],
+      orderBy: [{ field: { fieldPath: 'synced' }, direction: 'ASCENDING' }, { field: { fieldPath: '__name__' }, direction: 'ASCENDING' }],
+      limit: pageSize
+    };
+    if (cursor) query.where = { fieldFilter: { field: { fieldPath: 'synced' }, op: 'GREATER_THAN_OR_EQUAL', value: { timestampValue: cursor } } };
+    if (after) query.startAt = { values: [{ timestampValue: after.synced }, { referenceValue: after.name }], before: false };
+    const results = await firestore('POST', userPath() + ':runQuery', { structuredQuery: query });
+    readTime ||= results.find(result => result.readTime)?.readTime ?? '';
+    const docs = results.map(result => result.document).filter(Boolean);
+    for (const doc of docs) {
+      let row;
+      try {
+        const raw = JSON.parse(doc.fields?.payload?.stringValue ?? 'null');
+        row = isSealed(raw) ? await unseal(dataKey, raw) : raw;
+        sealedRemote.set(row?.id, isSealed(raw));
+      } catch {
+        throw new Error('Some entries in your account could not be opened with this passphrase.');
+      }
+      if (!valid(row) || !doc.name.endsWith('/entries/' + row.id)) continue;
+      synced.set(row.id, row);
+      changed.push(row);
+    }
+    if (docs.length < pageSize) break;
+    const last = docs.at(-1);
+    after = { synced: last.fields.synced.timestampValue, name: last.name };
+  }
+  if (readTime) cursor = toMillisecond(readTime);
+  loaded = true;
+  await cacheEntries(changed);
+  if (disabledElsewhere) {
+    // Turned off on another device, which rewrote the account's journal unencrypted.
+    forget('keyring');
+    dataKey = null;
+    await rewritePending();
+    await cacheEntries([...synced.values()]);
+  }
+}
+// Writes rows to the account, encrypted with key when it is set.
+async function push(rows, key = dataKey) {
+  for (let index = 0; index < rows.length; index += commitSize) {
+    const batch = rows.slice(index, index + commitSize);
+    const writes = [];
+    for (const row of batch) {
+      const payload = JSON.stringify(key ? await seal(key, row) : row);
+      if (payload.length > payloadLimit) throw new Error('An entry is too long to sync. Shorten its description or note.');
+      writes.push({
+        update: {
+          name: userPath() + '/entries/' + row.id,
+          fields: { payload: text(payload), updated: { integerValue: String(row.updated) }, version: text(row.version) }
+        },
+        updateTransforms: [{ fieldPath: 'synced', setToServerValue: 'REQUEST_TIME' }]
+      });
+    }
+    await firestore('POST', documents() + ':commit', { writes });
+    for (const row of batch) {
+      synced.set(row.id, row);
+      sealedRemote.set(row.id, Boolean(key));
+    }
+    await cacheEntries(batch);
+  }
+}
+// Rewrites account entries whose encryption doesn't match the lock setting.
+function rewriteRemote(key) {
+  return push([...synced.values()].filter(row => sealedRemote.get(row.id) !== Boolean(key)), key);
+}
+// Stores this device's keyring in the account when it has none, an older one,
+// or a lock that was turned off before this device turned it on again.
+async function publishKeyring() {
+  const local = localKeyring();
+  const remote = remoteKeyring;
+  if (!local || (remote && remote.id === local.id && remote.updated >= local.updated)) return;
+  await putKeyring(local);
+}
+function finish() {
+  busy = false;
+  if (lockRequested) {
+    lockRequested = false;
+    lock();
+  }
+}
+// Reads changes from the account, then uploads this device's changes.
+export async function sync() {
+  if (busy) return;
+  needsUnlock();
+  if (!session()) throw signInNeeded();
+  busy = true;
+  try {
+    await restoring;
+    await pull();
+    await publishKeyring();
+    const snapshot = pending();
+    const winners = latest([...synced.values(), ...snapshot]);
+    const changes = winners.filter(row => synced.get(row.id)?.version !== row.version);
+    if (changes.length) await push(changes);
+    for (const row of snapshot) dropChange(row.version);
+    if (snapshot.length) write('lastSync', Date.now());
+    await rewriteRemote(dataKey);
+    return snapshot.length ? 'Synced to your account.' : 'Your journal is up to date.';
+  } finally {
+    finish();
+  }
+}
+// Removes the account's journal and settings from this device.
+async function clearDevice() {
+  for (const key of Object.keys(localStorage)) if (key.startsWith(prefix + operation)) localStorage.removeItem(key);
+  ['session', 'uid', 'keyring', 'lastSync', 'privacyLock', 'guest'].forEach(forget);
+  dataKey = null;
+  accountKeyring = null;
+  remoteKeyring = null;
+  pendingRows = new Map();
+  synced = new Map();
+  sealedRemote = new Map();
+  cursor = '';
+  loaded = false;
+  saved = false;
+  idToken = '';
+  expired = false;
+  await store.write([], [], true).catch(error => console.warn('Folio could not clear this device\'s copy:', error));
+}
+// Signs out and removes this account's journal from the device. It stays in the account.
+export async function signOut() {
+  if (busy) throw new Error('Folio is syncing. Try again in a moment.');
+  await clearDevice();
+}
+// Deletes every entry and the account itself, after a fresh Google sign-in.
+export async function deleteAccount(credential) {
+  if (busy) throw new Error('Folio is syncing. Try again in a moment.');
+  const uid = read('uid');
+  const data = await firebaseSignIn(credential);
+  if (data.localId !== uid) throw new Error('Choose the Google account you use with Folio.');
+  busy = true;
+  try {
+    let after;
+    for (;;) {
+      const query = { from: [{ collectionId: 'entries' }], select: { fields: [{ fieldPath: '__name__' }] }, orderBy: [{ field: { fieldPath: '__name__' } }], limit: pageSize };
+      if (after) query.startAt = { values: [{ referenceValue: after }], before: false };
+      const docs = (await firestore('POST', userPath() + ':runQuery', { structuredQuery: query })).map(result => result.document).filter(Boolean);
+      for (let index = 0; index < docs.length; index += commitSize) {
+        await firestore('POST', documents() + ':commit', { writes: docs.slice(index, index + commitSize).map(doc => ({ delete: doc.name })) });
+      }
+      if (docs.length < pageSize) break;
+      after = docs.at(-1).name;
+    }
+    await firestore('POST', documents() + ':commit', { writes: [{ delete: userPath() + '/meta/keyring' }] });
+    await authRequest(identityApi + 'accounts:delete', { idToken: data.idToken });
+  } finally {
+    busy = false;
+  }
+  await clearDevice();
+}
+
+// Reads journals that earlier versions of Folio synced to Google Drive.
+function driveToken() {
+  const oauth = window.google?.accounts?.oauth2;
+  if (!oauth) return Promise.reject(new Error('Google sign-in is loading. Check your connection and try again.'));
+  return new Promise((resolve, reject) => {
+    oauth.initTokenClient({
+      client_id: config.googleClientId,
+      scope: driveScope,
+      callback(response) {
+        if (!response.access_token || !oauth.hasGrantedAllScopes(response, driveScope)) reject(new Error('Google Drive access was declined.'));
+        else resolve(response.access_token);
+      },
+      error_callback() { reject(new Error('Google sign-in was closed or blocked. Allow the popup and try again.')); }
+    }).requestAccessToken({ prompt: 'select_account' });
+  });
+}
+export async function importFromDrive() {
+  needsUnlock();
+  await prepareGoogle();
+  const access = await driveToken();
+  const drive = async path => {
+    const response = await fetch('https://www.googleapis.com' + path, { cache: 'no-store', signal: AbortSignal.timeout(20000), headers: { Authorization: 'Bearer ' + access } });
+    if (!response.ok) throw new Error('Google Drive returned an error (' + response.status + ').');
+    return response.json();
+  };
   const ids = [];
   let pageToken;
   do {
     const params = new URLSearchParams({ spaces: 'appDataFolder', q: "name contains 'folio-v1-'", pageSize: '1000', fields: 'nextPageToken,files(id)' });
     if (pageToken) params.set('pageToken', pageToken);
-    const result = await request('/drive/v3/files?' + params);
+    const result = await drive('/drive/v3/files?' + params);
     ids.push(...(result.files ?? []).map(file => file.id));
     pageToken = result.nextPageToken;
   } while (pageToken);
-  // Files that left Drive were merged into a newer file by a device.
-  const present = new Set(ids);
-  const gone = [...fileCache.keys()].filter(id => !present.has(id));
-  gone.forEach(id => fileCache.delete(id));
-  const fresh = ids.filter(id => !fileCache.has(id));
-  for (let index = 0; index < fresh.length; index += 8) {
-    await Promise.all(fresh.slice(index, index + 8).map(async id => {
-      fileCache.set(id, validateBatch(await download(id)));
-    }));
-  }
-  archive = latest(ids.flatMap(id => fileCache.get(id)));
-  loaded = true;
-  await remember({ files: fresh, forget: gone, reset: switched });
-}
-function validateBatch(batch) {
-  if (batch?.schema !== 1 || !Array.isArray(batch.records) || !batch.records.every(valid)) {
-    throw new Error('A Folio archive could not be read. Pending changes stay on this device.');
-  }
-  return batch.records;
-}
-async function upload(rows) {
-  const boundary = 'folio_' + crypto.randomUUID();
-  const payload = JSON.stringify({ schema: 1, records: rows });
-  const metadata = { name: 'folio-v1-' + dateKey() + '-' + crypto.randomUUID() + '.json', parents: ['appDataFolder'], mimeType: 'application/json' };
-  const body = [
-    '--' + boundary, 'Content-Type: application/json; charset=UTF-8', '', JSON.stringify(metadata),
-    '--' + boundary, 'Content-Type: application/json; charset=UTF-8', '', payload, '--' + boundary + '--', ''
-  ].join('\r\n');
-  const { id } = await request('/upload/drive/v3/files?uploadType=multipart&fields=id', {
-    method: 'POST', headers: { 'Content-Type': 'multipart/related; boundary=' + boundary }, body
-  });
-  const confirmed = await download(id);
-  if (JSON.stringify(confirmed) !== payload) throw new Error('The uploaded archive could not be verified. Try syncing again.');
-  const records = validateBatch(confirmed);
-  fileCache.set(id, records);
-  archive = latest([...archive, ...records]);
-  await remember({ files: [id] });
-  return id;
-}
-// Each sync adds a file to Drive. Once there are many, write their merged
-// contents to one verified file, then delete the files it replaces.
-async function compact() {
-  const ids = [...fileCache.keys()];
-  if (ids.length <= compactAfter) return;
-  await upload(latest(ids.flatMap(id => fileCache.get(id))));
+  if (!ids.length) throw new Error('No earlier Folio history was found in this Google account\'s Drive.');
+  const records = [];
   for (let index = 0; index < ids.length; index += 8) {
-    const batch = ids.slice(index, index + 8);
-    await Promise.all(batch.map(async id => {
-      try {
-        await request('/drive/v3/files/' + encodeURIComponent(id), { method: 'DELETE' });
-      } catch (error) {
-        if (error.status !== 404) throw error;
-      }
-      fileCache.delete(id);
-    }));
-    await remember({ forget: batch });
+    const batches = await Promise.all(ids.slice(index, index + 8).map(id => drive('/drive/v3/files/' + encodeURIComponent(id) + '?alt=media')));
+    for (const batch of batches) if (batch?.schema === 1 && Array.isArray(batch.records)) records.push(...batch.records);
   }
-}
-export async function sync(mode) {
-  if (busy) return;
-  busy = true;
-  try {
-    await restoring;
-    if (!drive.authorized) {
-      if (mode === 'auto') return;
-      await authorize();
-    }
-    await refresh();
-    if (mode === 'history') return;
-    const snapshot = pending();
-    const known = new Map(archive.map(row => [row.id, row]));
-    const winners = latest([...archive, ...snapshot]);
-    const changes = winners.filter(row => known.get(row.id)?.version !== row.version);
-    if (changes.length) {
-      await upload(changes);
-    }
-    for (const row of snapshot) localStorage.removeItem(prefix + operation + row.version);
-    if (snapshot.length) write('lastSync', Date.now());
-    try {
-      await compact();
-    } catch (error) {
-      console.warn('Folio will tidy Drive history on a later sync:', error);
-    }
-    return snapshot.length ? 'Synced to Google Drive.' : 'Drive history is up to date.';
-  } finally {
-    busy = false;
-  }
+  return importRows(latest(records.filter(valid)));
 }
 export function csv(rows) {
   const safelyQuote = value => {

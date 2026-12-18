@@ -1,44 +1,88 @@
 # Folio Money Manager
 
-Folio is an installable personal spending journal for Android and iPhone. It runs from a static website and uses your Google Drive for archived transactions. See the [privacy policy](privacy.html).
+Folio is an installable spending and income journal for phones and computers. People sign in with Google to keep their journal in their own account and use it on all their devices, or use it on one device without an account. It runs on free plans that need no credit card: Firebase (sign-in and database) and Cloudflare Pages (hosting). See the [privacy policy](privacy.html) and [terms](terms.html).
+
+## How it works
+
+- **App:** a web app with no build step. It installs to the home screen and works offline.
+- **Sign-in:** Google sign-in through Firebase Authentication. Folio calls Firebase's web APIs directly, so it needs no Firebase SDK.
+- **Data:** Cloud Firestore keeps each transaction as a document under `users/{user ID}/entries`. The rules in [firestore.rules](firestore.rules) let each person read and write only their own journal, and stop an older edit from replacing a newer one.
+- **Offline:** changes are saved in the browser first and sync about eight seconds after the last edit. A copy of the journal stays on the device.
+- **Privacy lock (optional):** encrypts a person's journal on their devices and in Firestore, so even you, as the operator, can't read it.
+
+Firebase's web API key and project ID in [config.js](config.js) are public identifiers, not secrets. The rules protect the data.
+
+## Set up accounts
+
+Do this once, in the Firebase console, on the free **Spark** plan. Don't link a billing account: Spark then stays free, and Firebase pauses service at the daily limits instead of charging.
+
+1. **Create the project.** In the [Firebase console](https://console.firebase.google.com/), select **Create a project** and choose your existing Google Cloud project, the one that has Folio's OAuth client. Keeping one project lets **Import from Google Drive** read journals synced by earlier versions. Google Analytics isn't needed.
+2. **Turn on Google sign-in.** Open **Authentication → Sign-in method**, enable **Google** and save. Edit Google again and, under **Safelist client IDs from external projects**, add the client ID from `config.js`, so Firebase accepts sign-ins from Folio's own button. Under **Authentication → Settings → Authorized domains**, add your site's domain, for example `folio.pages.dev`.
+3. **Create the database.** Open **Firestore Database → Create database**. Choose a location near your users, for example `asia-south1` (Mumbai), which can't be changed later, and start in production mode. On the **Rules** tab, paste the contents of `firestore.rules` and select **Publish**.
+4. **Copy the web settings.** Open **Project settings → General → Your apps**, add a **Web** app (Firebase Hosting isn't needed) and copy `apiKey` and `projectId` into `config.js`.
+5. **Allow your site to use Google sign-in.** In [Google Cloud Console → Credentials](https://console.cloud.google.com/apis/credentials), open the OAuth web client whose ID is in `config.js`. Under **Authorized JavaScript origins**, add your site, for example `https://folio.pages.dev`. For local testing, also add `http://localhost:8000` and `http://localhost`. The client must be in the same project as Firebase.
+6. **Restrict the API key.** In the same Credentials page, open the **Browser key** Firebase created. Under **Application restrictions**, choose **Websites** and add your site, for example `https://folio.pages.dev/*`, and `http://localhost:8000/*`. Firebase already limits the key to its own services, which include the three Folio uses: **Identity Toolkit API**, **Token Service API** and **Cloud Firestore API**.
+7. **Publish the sign-in screen.** In **Google Auth Platform → Branding**, set the app name, your site as the home page, and links to `privacy.html` and `terms.html` on your site. Then select **Publish app** under **Audience**. Sign-in uses only basic profile scopes. **Import from Google Drive** also asks for `drive.appdata`. Cloud Console shows whether Google needs to verify the app.
+
+Until `config.js` has an API key and project ID, Folio runs on one device without accounts.
+
+## Host on Cloudflare Pages
+
+Cloudflare Pages serves static sites free, with no bandwidth limit. It also sends the security headers in [_headers](_headers): a strict Content-Security-Policy, framing protection, and an update check for `sw.js` on every visit. GitHub Pages can't send these headers.
+
+1. Create a free Cloudflare account. The **Create application** button in **Workers & Pages** makes a Worker, so open the [Pages setup](https://dash.cloudflare.com/?to=/:account/workers-and-pages/create/pages) directly. Select **Import an existing Git repository** and connect GitHub. When GitHub asks, give Cloudflare access to **Only select repositories** and choose this one.
+2. The project name becomes the address, `<name>.pages.dev`, and can't be changed later. Set the production branch to `main`, the framework preset to **None**, and leave the build command and output directory empty. The site is the repository root.
+3. After the first deploy, open your `*.pages.dev` address and finish steps 2, 5 and 7 of **Set up accounts** with it. Each push to `main` then deploys automatically.
+
+Browsers keep each site's storage separately, so a new address starts with an empty device copy. Before moving people from the GitHub Pages address, ask them to open Folio there once so it can sync. At the new address, they sign in and, if needed, use **Settings → Import from Google Drive**. Keep both addresses in **Authorized domains** and **JavaScript origins** during the move, then turn off GitHub Pages.
 
 ## Run a local preview
-
-Open a terminal in the extracted Folio folder and run:
 
 ```powershell
 python -m http.server 8000
 ```
 
-Open [the local preview](http://localhost:8000). The example dashboard is labeled **Sample data**. Select **Exit sample mode** or save your first transaction to start your own journal. Folio starts in INR. Change the currency in **Settings** before entering transactions if needed. Each transaction keeps its original currency.
+Open [the local preview](http://localhost:8000). Without accounts set up, Folio opens straight into a journal on this device. The example dashboard is labeled **Sample data**: select **Exit sample mode** or save a transaction to start your own.
 
-## Host on GitHub Pages
+## Free plan limits
 
-1. Create a GitHub repository and upload the contents of the extracted Folio folder to the root of its `main` branch. Keep `index.html` and the other app files together.
-2. Open **Settings → Pages** and select **Deploy from a branch**, then **main → / (root)**.
-3. Open the resulting HTTPS site on your phone. In iPhone Safari, use **Share → Add to Home Screen**. In Android Chrome, use **Install app** or **Add to Home screen** in the browser menu.
+Spark gives each project 1 GiB of Firestore storage, 50,000 document reads and 20,000 writes a day. Google sign-in has no charge. As a rough guide:
 
-The repository contains application code. Your journal entries stay in the browser and your Google Drive. See [GitHub Pages publishing options](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site).
+- Saving or editing a transaction is one write.
+- A new device's first sync reads one document per transaction. After that, each sync reads only what changed, at least one read each time. While Folio is open, it checks for changes every five minutes and when it comes back on screen.
+- Turning the privacy lock on or off rewrites every entry once.
 
-## Connect Google Drive
-
-1. Create or select a project in [Google Cloud Console](https://console.cloud.google.com/) and enable the Google Drive API.
-2. Configure Google Auth Platform branding and audience. If the project is external and in Testing, add your Google account under **Test users**. To let anyone sign in, add the home page (your Folio address) and privacy policy (`privacy.html` on the same site) under **Branding**, then select **Publish app** under **Audience**. Folio asks only for `drive.appdata`. Cloud Console shows each scope's category and whether Google needs to verify the app.
-3. Create an OAuth client with application type **Web application**. In **Authorized JavaScript origins**, add your GitHub Pages origin, for example `https://YOUR-USERNAME.github.io`. Origins exclude the repository path. For local previews, also add `http://localhost:8000`. Folio uses Google's popup token flow.
-4. Open Folio **Settings**, paste the OAuth **client ID**, then select **Save Drive setup** and **Sync now**. Choose the Google account you intend to use for the journal. Use the same client ID and Google account on another device.
-
-[Google OAuth token setup](https://developers.google.com/identity/oauth2/web/guides/use-token-model) · [Drive application-data folder](https://developers.google.com/workspace/drive/api/guides/appdata)
+That's enough for a few hundred active people a day. When a limit is reached, syncing pauses until the daily reset and changes wait on each device. Check **Usage** in the Firebase console. The daily limits are shared by everyone, so someone could use them up on purpose. [Firebase App Check](https://firebase.google.com/docs/app-check) can help if that happens.
 
 ## How storage and sync work
 
-- New transactions, edits and deletions are saved in the browser immediately, including offline after the app has loaded once. Keep the same browser profile and site address to access pending changes. After your first save, Folio asks the browser to keep its storage when the device runs low on space.
-- While Folio is open, online and connected to Google, it uploads changes about eight seconds after your last edit. Google access tokens last about an hour and are held in memory, so after that, or after reopening Folio, select **Sync now** to reconnect. If a change waits more than a day, Folio shows a reminder. A closed app has no scheduled uploader.
-- Folio writes changes to a private application-data folder in Google Drive. It reads back each uploaded file before removing the matching pending entries. Synced history is also kept on the device in IndexedDB, so it shows after reopening Folio and offline. On a new device, select **Refresh from Drive** once.
-- Each upload adds a file to Drive. Once there are more than 30, the next sync writes their merged contents to one file, reads it back, then deletes the files it replaces.
-- When two devices edit the same transaction, Folio applies the version with the latest edit timestamp. Synced deletions disappear from the journal and exports.
-- Export transaction search results as CSV. In **Settings**, export all available real transactions across currencies as CSV or JSON.
+- New transactions, edits and deletions are saved in the browser immediately, including offline. After the first save, Folio asks the browser to keep its storage when the device runs low on space.
+- While Folio is open, online and signed in, it uploads changes about eight seconds after the last edit and checks for changes from other devices. People stay signed in until they sign out.
+- When two devices edit the same transaction, the edit with the latest timestamp wins. Deletions sync too.
+- **Sign out** removes the journal from that device; it stays in the account. **Delete account** deletes every entry and the sign-in account after a fresh Google sign-in.
+- Without an account, the journal stays in the browser. Signing in later adds it to the account.
+- Export search results as CSV, or the whole journal as CSV or JSON. **Import JSON** restores an export. **Import from Google Drive** brings in journals synced by earlier versions of Folio. Entries already in the journal are skipped. Exports aren't encrypted.
+- Earlier versions kept a copy of Drive history on each device. On its first start, this version moves that copy into the journal, so it syncs to the account after sign-in.
 
-## Updates
+## Privacy lock and encryption
+
+The optional **Privacy lock** in Settings encrypts a person's journal. Folio then asks for the passphrase when it opens and after five minutes without activity.
+
+- **Turning it on.** Choose a passphrase of at least 10 characters. Folio shows a 32-character recovery key once. If someone forgets the passphrase and loses the recovery key, nobody can open their entries.
+- **What's encrypted.** Pending changes, the device copy and every entry in Firestore, with AES-256-GCM. The account's name and email, the number of entries and their edit times aren't encrypted. Neither are exports.
+- **How the keys work.** A random encryption key protects the journal. Folio stores it only in wrapped form: once with a key derived from the passphrase (PBKDF2-SHA-256, 600,000 rounds) and once with the recovery key. The wrapped key is kept on the device and in `users/{user ID}/meta/keyring`.
+- **Other devices** show **Your account's journal is encrypted** and ask for the same passphrase. A device that already has a lock with a different passphrase must turn its lock off first.
+- **Forgot the passphrase:** on the lock screen, select **Forgot your passphrase? Use your recovery key**.
+- **Changing the passphrase or recovery key** reaches other devices when they sync. It doesn't change the encryption key itself. If a passphrase or recovery key may have been seen, turn the lock off and on again to get a new key.
+- **Turning it off** rewrites the account's journal unencrypted, and the other devices turn off their lock when they sync.
+
+Locks set up in earlier versions of Folio only hide the screen. To encrypt, turn that lock off, then on again.
+
+## Themes
+
+You can select **System**, **Light**, **Dark** or **Ocean** in Settings. The reporting period defaults to the current calendar month. Select an earlier month or **All time** when needed.
+
+## Updates and tests
 
 Installed copies of Folio keep working offline from a cached copy. When a new version has downloaded, Folio shows **A new version of Folio is ready** with a **Reload** button.
 
@@ -48,7 +92,7 @@ The service worker's cache version is a hash of the app files. After changing an
 node scripts/stamp-version.mjs
 ```
 
-Run the tests with Node.js 22 or later:
+Run the tests with Node.js 22 or later. They use stand-ins for Firebase and Google, so they need no network:
 
 ```powershell
 node --test "tests/*.test.mjs"
@@ -56,8 +100,8 @@ node --test "tests/*.test.mjs"
 
 GitHub Actions runs both checks on every push and fails if the version is out of date.
 
-## Themes and privacy lock
+## Before you invite others
 
-You can select **System**, **Light**, **Dark** or **Ocean** in Settings. The reporting period defaults to the current calendar month, including February and leap years. Select an earlier month or **All time** when needed.
-
-The optional **Privacy lock** requires a passphrase when reopening Folio and after five minutes without activity. It applies to the current browser or installed app. It hides the interface and does not encrypt browser storage or Drive archives. Remember your passphrase before enabling it. Clearing the site's browser storage also removes unsynced changes.
+- Finish **Set up accounts** and **Host on Cloudflare Pages**, then test sign-in, sync between two devices, sign-out and account deletion on your phone.
+- Review [privacy.html](privacy.html) and [terms.html](terms.html). They're a starting point, not legal advice. If you're in India, check your duties under the Digital Personal Data Protection Act. Both pages send questions to GitHub issues: consider adding a contact email you're happy to publish.
+- Keep the Firebase project on the Spark plan.

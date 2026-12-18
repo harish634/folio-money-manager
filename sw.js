@@ -1,8 +1,8 @@
 // Set by scripts/stamp-version.mjs from the contents of the files below. CI fails if it is stale.
-const version = '886cdd552b71';
+const version = '3b7fb9bb7b00';
 const cachePrefix = 'folio-shell:' + self.registration.scope + ':';
 const cacheName = cachePrefix + version;
-const assets = ['./', './index.html', './app.js', './ledger.js', './store.js', './styles.css', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
+const assets = ['./', './index.html', './app.js', './ledger.js', './config.js', './store.js', './vault.js', './styles.css', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 const scopePath = new URL(self.registration.scope).pathname;
 
 self.addEventListener('install', event => {

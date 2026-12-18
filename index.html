@@ -3,9 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="folio-google-client-id" content="405212067244-k3nufq2atuhgmt8amdpmcror4liscn6h.apps.googleusercontent.com">
   <meta name="theme-color" content="#f7f7fc">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; connect-src 'self' https://accounts.google.com/gsi/ https://www.googleapis.com; frame-src https://accounts.google.com/gsi/; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; connect-src 'self' https://accounts.google.com/gsi/ https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com https://www.googleapis.com; frame-src https://accounts.google.com/gsi/; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'">
   <meta name="description" content="Folio is your personal spending and income journal.">
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="apple-touch-icon" href="./icon-192.png">
@@ -23,8 +22,8 @@
       <a href="#categories" data-page="categories"><span aria-hidden="true">◉</span>Categories</a>
       <a href="#settings" data-page="settings"><span aria-hidden="true">⚙</span>Settings</a>
     </nav>
-    <a class="side-status" href="#settings"><b aria-hidden="true">☁</b><span>Google Drive<small id="side-status">Offline ready</small></span><span aria-hidden="true">›</span></a>
-    <a class="side-link" href="./privacy.html">Privacy policy</a>
+    <a class="side-status" href="#settings"><b aria-hidden="true">☁</b><span><span id="side-title">Account</span><small id="side-status">This device only</small></span><span aria-hidden="true">›</span></a>
+    <span class="side-link"><a href="./privacy.html">Privacy</a> · <a href="./terms.html">Terms</a></span>
   </aside>
   <main id="main"></main>
   <dialog id="editor" aria-labelledby="editor-title">
@@ -36,6 +35,17 @@
       <label>Category<select name="category"></select></label>
       <label>Note <span class="muted">· optional</span><input name="note" maxlength="240" placeholder="Anything to remember?"></label>
       <div class="dialog-actions"><button type="button" class="button danger" id="delete-entry">Delete</button><button class="button primary" type="submit">Save transaction</button></div>
+    </form>
+  </dialog>
+  <dialog id="recovery" aria-labelledby="recovery-title">
+    <form id="recovery-form">
+      <h2 id="recovery-title">Save your recovery key</h2>
+      <p>If you forget your passphrase, this key is the only way to open your journal. Folio can't show it again. Keep it somewhere private, such as a password manager or a printed copy.</p>
+      <code id="recovery-code" class="recovery-code"></code>
+      <div class="actions"><button type="button" class="button" id="recovery-copy">Copy</button><button type="button" class="button" id="recovery-download">↓ Download</button></div>
+      <label class="check"><input type="checkbox" id="recovery-saved"> I've saved my recovery key</label>
+      <p id="recovery-error" role="status"></p>
+      <div class="dialog-actions"><button class="button primary">Done</button></div>
     </form>
   </dialog>
   <div id="toast" role="status" aria-live="polite"></div>

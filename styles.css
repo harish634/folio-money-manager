@@ -18,7 +18,7 @@ body:has(.lock-card) main{display:grid;place-items:center;min-height:100dvh;marg
 .lock-card form{display:grid;gap:9px}
 .lock-card #unlock-error{margin:0;color:var(--danger,#a33450)}
 .lock-card #unlock-error:empty{display:none}
-.side-link{margin-top:10px;padding:0 11px;font-size:12px;color:var(--muted)}.side-link:hover{text-decoration:underline}
+.side-link{margin-top:10px;padding:0 11px;font-size:12px;color:var(--muted)}.side-link a{color:inherit}.side-link a:hover{text-decoration:underline}
 @media(max-width:760px){.side-link{display:none}}
 .doc main{margin:0 auto;max-width:720px;padding:32px 20px 56px}.doc h1{font-size:clamp(29px,4vw,40px);letter-spacing:-.05em;margin:12px 0 6px}.doc h2{font-size:19px;letter-spacing:-.03em;margin:28px 0 8px}
 .doc p,.doc li{font-size:15px;line-height:1.6}.doc p{margin:0 0 12px}.doc ul{padding-left:20px;margin:0 0 12px}.doc main a:not(.plain){color:var(--accent,#5032bc);text-decoration:underline}
@@ -39,3 +39,11 @@ input,select{border-color:var(--line)}
 .danger,.negative{color:var(--danger,#a33450)}
 dialog{background:var(--paper)}
 @media(max-width:760px){.sidebar{background:var(--paper)}}
+.recovery-code{display:block;padding:14px 12px;border-radius:12px;background:var(--soft);color:var(--text);font:650 17px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;letter-spacing:.04em;text-align:center;overflow-wrap:anywhere;user-select:all}
+#recovery h2{font-size:22px;letter-spacing:-.03em}#recovery p{color:var(--muted);font-size:14px;line-height:1.55}#recovery #recovery-error{color:var(--danger,#a33450);margin:0}#recovery #recovery-error:empty{display:none}
+label.check{display:flex;align-items:center;gap:9px;font-size:14px}label.check input{width:20px;min-height:20px;margin:0;flex:none;accent-color:var(--violet)}
+.lock-card .plain{justify-self:center;white-space:normal;text-align:center}
+.welcome-card{text-align:center}.welcome-card .brand-mark{margin:0 auto 18px;width:52px;height:52px;padding-bottom:13px}.welcome-card .brand-mark i{width:5px}.welcome-card .plain{justify-self:center}
+.welcome-card,.welcome-card form{display:grid;gap:10px}.welcome-card p{margin:4px 0 8px}.welcome-card .fine{font-size:12px;line-height:1.5;margin-top:8px}.welcome-card .fine a{color:var(--accent,#5032bc);text-decoration:underline}
+.google-button{display:flex;justify-content:center;min-height:44px;color:var(--muted);font-size:13px}.settings .google-button{justify-content:flex-start;margin:4px 0 6px}
+.danger-zone{border-top:1px solid var(--line);margin-top:14px;padding-top:14px}.danger-link{color:var(--danger,#a33450)}

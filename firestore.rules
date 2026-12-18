@@ -1,0 +1,44 @@
+rules_version = '2';
+
+// Folio's Firestore security rules. Each signed-in person can read and write
+// only their own journal, under users/{their user ID}. Paste this file into
+// Firebase console → Firestore Database → Rules, then select Publish.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function owner(uid) {
+      return request.auth != null && request.auth.uid == uid;
+    }
+
+    // One document per transaction. payload is the entry as JSON, encrypted
+    // when the privacy lock is on. updated and version decide which edit wins.
+    match /users/{uid}/entries/{entryId} {
+      function validEntry(entryId) {
+        let data = request.resource.data;
+        return entryId.size() <= 64
+          && data.keys().hasOnly(['payload', 'updated', 'version', 'synced'])
+          && data.payload is string && data.payload.size() <= 4096
+          && data.updated is int
+          && data.version is string && data.version.size() > 0 && data.version.size() <= 64
+          && data.synced == request.time;
+      }
+      // An older edit never replaces a newer one.
+      function newer() {
+        return request.resource.data.updated > resource.data.updated
+          || (request.resource.data.updated == resource.data.updated && request.resource.data.version >= resource.data.version);
+      }
+      allow read, delete: if owner(uid);
+      allow create: if owner(uid) && validEntry(entryId);
+      allow update: if owner(uid) && validEntry(entryId) && newer();
+    }
+
+    // The privacy lock's wrapped encryption key. It can only be opened with the
+    // person's passphrase or recovery key.
+    match /users/{uid}/meta/keyring {
+      allow read, delete: if owner(uid);
+      allow create, update: if owner(uid)
+        && request.resource.data.keys().hasOnly(['payload'])
+        && request.resource.data.payload is string
+        && request.resource.data.payload.size() <= 8192;
+    }
+  }
+}
