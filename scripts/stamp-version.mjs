@@ -1,5 +1,5 @@
-// Stamps sw.js with a hash of the files it caches, so every change to the app
-// reaches installed copies as a new version.
+// Stamps sw.js with a hash of its own code and the files it caches, so every change
+// to the app or the worker reaches installed copies as a new version.
 //   node scripts/stamp-version.mjs          update sw.js (run before committing app changes)
 //   node scripts/stamp-version.mjs --check  fail if sw.js is out of date (used by CI)
 import { createHash } from 'node:crypto';
@@ -20,6 +20,8 @@ for (const file of files) {
   if (!/\.(png|ico|jpe?g|webp|gif)$/i.test(file)) bytes = Buffer.from(bytes.toString('utf8').replaceAll('\r\n', '\n'));
   hash.update(file + '\0').update(bytes).update('\0');
 }
+// The worker's own code, without its version line.
+hash.update('sw.js\0').update(worker.replaceAll('\r\n', '\n').replace(versionLine, ''));
 const version = hash.digest('hex').slice(0, 12);
 const stamped = worker.replace(versionLine, `const version = '${version}';`);
 if (process.argv.includes('--check')) {

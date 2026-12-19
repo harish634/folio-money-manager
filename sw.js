@@ -1,8 +1,9 @@
 // Set by scripts/stamp-version.mjs from the contents of the files below. CI fails if it is stale.
-const version = '3b7fb9bb7b00';
+const version = 'cbdec3151312';
 const cachePrefix = 'folio-shell:' + self.registration.scope + ':';
 const cacheName = cachePrefix + version;
-const assets = ['./', './index.html', './app.js', './ledger.js', './config.js', './store.js', './vault.js', './styles.css', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
+// The app page is stored as './' only: hosts such as Cloudflare Pages redirect index.html to it.
+const assets = ['./', './app.js', './ledger.js', './config.js', './store.js', './vault.js', './styles.css', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 const scopePath = new URL(self.registration.scope).pathname;
 
 self.addEventListener('install', event => {
@@ -29,7 +30,9 @@ self.addEventListener('fetch', event => {
   if (navigation && url.pathname !== scopePath && url.pathname !== scopePath + 'index.html') return;
   if (!navigation && !assets.some(asset => new URL(asset, self.registration.scope).href === url.href)) return;
   event.respondWith(caches.open(cacheName).then(async cache => {
-    const cached = await cache.match(navigation ? './index.html' : event.request);
-    return cached ?? fetch(event.request);
+    const cached = await cache.match(navigation ? './' : event.request);
+    if (!cached) return fetch(event.request);
+    // A browser refuses to open a page from a redirected response, so serve a plain copy.
+    return cached.redirected ? new Response(cached.body, { status: cached.status, statusText: cached.statusText, headers: cached.headers }) : cached;
   }));
 });
