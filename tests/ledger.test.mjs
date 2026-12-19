@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { memoryStore } from '../store.js';
-import { descriptions, device, entry, fakeFirebase, googleCredential, signedIn } from './fakes.mjs';
+import { browserStorage, descriptions, device, entry, fakeFirebase, googleCredential, signedIn } from './fakes.mjs';
 
 test('latest keeps the newest edit of each transaction', async () => {
   const { ledger } = await device();
@@ -35,7 +35,7 @@ test('changes made without an account survive a restart', async () => {
   const first = await device();
   first.ledger.useGuestMode(true);
   await first.ledger.save(entry());
-  const reopened = await device({ storage: first.storage });
+  const reopened = await device({ storage: first.storage, store: first.store });
   assert.equal(reopened.ledger.account.guest, true);
   assert.deepEqual(descriptions(reopened.ledger.pending()), ['Groceries']);
 });
@@ -193,7 +193,7 @@ test('an ended sign-in keeps changes and asks to sign in again', async () => {
   const phone = await signedIn(backend);
   await phone.ledger.save(entry({ description: 'Waiting' }));
   backend.users.delete('person-1');
-  const reopened = await device({ backend, storage: phone.storage });
+  const reopened = await device({ backend, storage: phone.storage, store: phone.store });
   await assert.rejects(reopened.ledger.sync(), /Sign in again/);
   assert.equal(reopened.ledger.account.expired, true);
   assert.equal(reopened.ledger.account.signedIn, false);
@@ -281,7 +281,8 @@ test('Drive history kept on the device by earlier versions moves into the accoun
   const phone = await device({ backend, store });
   phone.ledger.prefs.write('owner', 'drive-permission-id');
   assert.equal(await phone.ledger.migrateLegacy(), 2);
-  assert.deepEqual(await store.entries(), []);
+  // The Drive copies are gone; the history waits to sync as two changes.
+  assert.deepEqual((await store.entries()).map(([key]) => key.split(':')[0]), ['change', 'change']);
   assert.equal(phone.ledger.prefs.read('owner'), '');
   assert.equal(await phone.ledger.migrateLegacy(), 0);
   await phone.ledger.signIn(googleCredential('person-1'));
@@ -298,4 +299,58 @@ test('history in Google Drive from earlier versions can be imported', async () =
   globalThis.document = { head: { append() {} }, createElement: () => ({}) };
   assert.deepEqual(await phone.ledger.importFromDrive(), { added: 2, skipped: 0, invalid: 0 });
   assert.deepEqual(descriptions(phone.ledger.pending()), ['Drive coffee', 'Drive rent']);
+});
+
+const changeKeys = async store => (await store.entries('change:')).map(([key]) => key);
+const operationKeys = storage => Object.keys(storage).filter(key => key.includes(':operation:'));
+
+test('unsynced changes are kept in IndexedDB, not localStorage, until they sync', async () => {
+  const backend = fakeFirebase();
+  const phone = await signedIn(backend);
+  await phone.ledger.save(entry({ description: 'Bus fare' }));
+  const [row] = phone.ledger.pending();
+  assert.deepEqual(await changeKeys(phone.store), ['change:' + row.version]);
+  assert.deepEqual(operationKeys(phone.storage), []);
+  await phone.ledger.sync();
+  assert.deepEqual(await changeKeys(phone.store), []);
+  assert.deepEqual(phone.ledger.pending(), []);
+});
+
+test('changes that earlier versions kept in localStorage move to IndexedDB once', async () => {
+  const storage = browserStorage();
+  const store = memoryStore();
+  const old = { ...entry({ description: 'From an older version' }), id: 'old', version: 'old-1', updated: 1 };
+  const first = await device({ storage, store });
+  first.ledger.prefs.write('operation:old-1', JSON.stringify(old));
+  await first.ledger.loadPending();
+  assert.deepEqual(descriptions(first.ledger.pending()), ['From an older version']);
+  assert.deepEqual(operationKeys(storage), []);
+  assert.deepEqual(await changeKeys(store), ['change:old-1']);
+  const reopened = await device({ storage, store });
+  assert.deepEqual(reopened.ledger.pending(), [old]);
+});
+
+test('without IndexedDB, changes stay in localStorage and survive a restart', async () => {
+  const store = { ...memoryStore(), fallback: true };
+  const first = await device({ store });
+  first.ledger.useGuestMode(true);
+  await first.ledger.save(entry({ description: 'No IndexedDB' }));
+  assert.equal(operationKeys(first.storage).length, 1);
+  const reopened = await device({ storage: first.storage, store: { ...memoryStore(), fallback: true } });
+  assert.deepEqual(descriptions(reopened.ledger.pending()), ['No IndexedDB']);
+});
+
+test('if IndexedDB refuses a change, it is kept in localStorage instead', async () => {
+  const backend = fakeFirebase();
+  const working = memoryStore();
+  const failing = { ...working, write: () => Promise.reject(new Error('QuotaExceededError')) };
+  const phone = await signedIn(backend, 'person-1', { store: failing });
+  await phone.ledger.save(entry({ description: 'Kept anyway' }));
+  assert.equal(operationKeys(phone.storage).length, 1);
+  // IndexedDB works again after a restart: the change moves there and still syncs.
+  const reopened = await device({ backend, storage: phone.storage, store: working });
+  assert.deepEqual(operationKeys(phone.storage), []);
+  assert.equal((await changeKeys(working)).length, 1);
+  await reopened.ledger.sync();
+  assert.deepEqual(descriptions(backend.payloads('person-1')), ['Kept anyway']);
 });

@@ -49,7 +49,8 @@ test('turning on the lock encrypts entries on the device and in the account', as
   assert.equal(backend.keyring('person-1').id, JSON.parse(phone.ledger.prefs.read('keyring')).id);
   await phone.ledger.save(entry({ description: 'Morning coffee' }));
   assert.equal(hidden('Flat rent', phone.storage, await store.entries(), backend.payloads('person-1')), true);
-  assert.equal(hidden('Morning coffee', phone.storage), true);
+  assert.equal(hidden('Morning coffee', phone.storage, await store.entries()), true);
+  assert.equal((await store.entries('change:')).length, 1);
 });
 
 test('locking clears entries from memory until the passphrase is entered', async () => {
@@ -78,7 +79,7 @@ test('a second device opens the encrypted journal with the passphrase', async ()
   await assert.rejects(tablet.ledger.joinWithPassphrase('wrong passphrase'), /Incorrect passphrase/);
 
   await tablet.ledger.joinWithPassphrase(passphrase);
-  assert.equal(hidden('Airport taxi', tablet.storage), true);
+  assert.equal(hidden('Airport taxi', tablet.storage, await tablet.store.entries()), true);
   await tablet.ledger.sync();
   assert.deepEqual(descriptions(tablet.ledger.account.history), ['Airport taxi', 'Flat rent', 'Weekly groceries']);
   assert.equal(backend.payloads('person-1').every(isSealed), true);
@@ -152,5 +153,21 @@ test('importing into a locked journal stores the entries encrypted', async () =>
   const { phone } = await lockedPhone();
   const backup = JSON.stringify([{ description: 'Imported rent', type: 'expense', amount: 100, currency: 'INR', date: '2026-11-01', category: 'Home & bills' }]);
   assert.equal((await phone.ledger.importBackup(backup)).added, 1);
-  assert.equal(hidden('Imported rent', phone.storage), true);
+  assert.equal(hidden('Imported rent', phone.storage, await phone.store.entries()), true);
+});
+
+test('an encrypted change kept in localStorage by an earlier version moves to IndexedDB while locked', async () => {
+  const { phone, store } = await lockedPhone();
+  await phone.ledger.save(entry({ description: 'Older version coffee' }));
+  // Put the change where earlier versions kept it.
+  const [[key, sealed]] = await store.entries('change:');
+  await store.write([], [key]);
+  phone.ledger.prefs.write('operation:' + key.slice('change:'.length), JSON.stringify(sealed));
+
+  const reopened = await device({ storage: phone.storage, store });
+  assert.equal(Object.keys(phone.storage).some(name => name.includes(':operation:')), false);
+  assert.deepEqual(await store.entries('change:'), [[key, sealed]]);
+  assert.equal(hidden('Older version coffee', phone.storage, await store.entries()), true);
+  await reopened.ledger.unlock(passphrase);
+  assert.deepEqual(descriptions(reopened.ledger.pending()), ['Older version coffee']);
 });

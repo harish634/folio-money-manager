@@ -5,6 +5,9 @@ import {
 } from './vault.js';
 
 const prefix = 'folio-v1:' + new URL('./', import.meta.url).pathname + ':';
+// Unsynced changes: 'change:<version>' in IndexedDB. Earlier versions kept them in
+// localStorage as 'operation:<version>', which stays the fallback where IndexedDB fails.
+const change = 'change:';
 const operation = 'operation:';
 const day = 24 * 60 * 60 * 1000;
 // Firestore allows 500 writes per commit. Smaller commits keep each request quick.
@@ -127,13 +130,56 @@ export function useStore(next) { store = next; }
 export function pending() {
   return [...pendingRows.values()];
 }
+let channel;
+let announcing = false;
+const changesChannel = () => {
+  if (!channel && typeof BroadcastChannel === 'function') {
+    channel = new BroadcastChannel(prefix + 'changes');
+    // Node, in tests: don't keep the process running.
+    channel.unref?.();
+  }
+  return channel;
+};
+// Tells Folio's other tabs that this device's unsynced changes changed. IndexedDB,
+// unlike localStorage, has no storage event.
+function announce() {
+  if (announcing) return;
+  announcing = true;
+  setTimeout(() => {
+    announcing = false;
+    changesChannel()?.postMessage('changes');
+  }, 0);
+}
+// Calls back when another tab saves, syncs or clears this device's changes.
+export function watchChanges(callback) {
+  const listener = changesChannel();
+  if (listener) listener.onmessage = () => callback();
+}
 // Reads this device's unsynced changes, decrypting them while Folio is unlocked.
+// Moves any that earlier versions kept in localStorage into IndexedDB.
 export async function loadPending() {
-  const next = new Map();
+  const raws = [];
+  if (!store.fallback) {
+    try {
+      for (const [, raw] of await store.entries(change)) raws.push(raw);
+    } catch (error) {
+      console.warn('Folio could not read the changes kept on this device:', error);
+    }
+  }
+  const moves = [];
   for (const key of Object.keys(localStorage)) {
     if (!key.startsWith(prefix + operation)) continue;
     try {
-      let row = JSON.parse(localStorage.getItem(key));
+      const raw = JSON.parse(localStorage.getItem(key));
+      raws.push(raw);
+      moves.push([key, raw]);
+    } catch (error) {
+      console.warn('Folio skipped a change it could not read:', error);
+    }
+  }
+  const next = new Map();
+  for (let row of raws) {
+    try {
       if (isSealed(row)) {
         if (!dataKey) continue;
         row = await unseal(dataKey, row);
@@ -144,18 +190,57 @@ export async function loadPending() {
     }
   }
   pendingRows = next;
+  if (!moves.length || store.fallback) return;
+  try {
+    // Encrypted changes move as they are, so this works while Folio is locked.
+    await store.write(moves.map(([key, raw]) => [change + key.slice((prefix + operation).length), raw]));
+    for (const [key] of moves) localStorage.removeItem(key);
+  } catch (error) {
+    console.warn('Folio will move its changes into IndexedDB later:', error);
+  }
 }
-async function storeChange(row) {
-  write(operation + row.version, JSON.stringify(dataKey ? await seal(dataKey, row) : row));
-  pendingRows.set(row.version, row);
+// Stores rows as unsynced changes, encrypted while the lock is on, in one IndexedDB
+// transaction. Where IndexedDB is missing or fails, they go to localStorage.
+async function storeChanges(rows) {
+  if (!rows.length) return;
+  const values = [];
+  for (const row of rows) values.push([row, dataKey ? await seal(dataKey, row) : row]);
+  let inStore = false;
+  if (!store.fallback) {
+    try {
+      await store.write(values.map(([row, value]) => [change + row.version, value]));
+      inStore = true;
+    } catch (error) {
+      console.warn('Folio is keeping changes in localStorage because IndexedDB failed:', error);
+    }
+  }
+  try {
+    for (const [row, value] of values) {
+      // An older copy of the same change may be in localStorage, for example unencrypted.
+      if (inStore) forget(operation + row.version);
+      else write(operation + row.version, JSON.stringify(value));
+      pendingRows.set(row.version, row);
+    }
+  } finally {
+    announce();
+  }
 }
-function dropChange(version) {
-  forget(operation + version);
-  pendingRows.delete(version);
+// Removes changes that reached the account.
+async function dropChanges(versions) {
+  if (!versions.length) return;
+  for (const version of versions) {
+    forget(operation + version);
+    pendingRows.delete(version);
+  }
+  if (!store.fallback) {
+    // Left behind if this fails: the next sync finds them already in the account and removes them.
+    await store.write([], versions.map(version => change + version)).catch(error => console.warn('Folio could not tidy its synced changes:', error));
+  }
+  announce();
 }
 // Stores pending changes again so they match the lock setting.
-async function rewritePending() {
-  for (const row of pending()) await storeChange(row);
+function rewritePending() {
+  return storeChanges(pending());
 }
 function needsUnlock() {
   if (localKeyring() && !dataKey) throw new Error('Unlock Folio first.');
@@ -165,7 +250,7 @@ export async function save(fields, previous) {
   const version = crypto.randomUUID();
   const row = { ...fields, id: previous?.id ?? version, version, updated: Math.max(Date.now(), (previous?.updated ?? 0) + 1) };
   if (!valid(row)) throw new Error('Check the amount, date and transaction details.');
-  await storeChange(row);
+  await storeChanges([row]);
 }
 
 const importFields = ['id', 'version', 'updated', 'type', 'description', 'amount', 'currency', 'date', 'category', 'note'];
@@ -175,6 +260,7 @@ async function importRows(rows) {
   needsUnlock();
   const current = new Map(latest([...synced.values(), ...pending()]).map(row => [row.id, row]));
   const result = { added: 0, skipped: 0, invalid: 0 };
+  const accepted = [];
   for (const source of rows) {
     const row = {};
     for (const key of importFields) if (source && typeof source === 'object' && Object.hasOwn(source, key)) row[key] = source[key];
@@ -192,13 +278,14 @@ async function importRows(rows) {
       result.skipped++;
       continue;
     }
-    try {
-      await storeChange(row);
-    } catch {
-      throw new Error('Imported ' + result.added + ' transactions before this device ran out of storage. Sync, then import the file again.');
-    }
+    accepted.push(row);
     current.set(row.id, row);
     result.added++;
+  }
+  try {
+    await storeChanges(accepted);
+  } catch {
+    throw new Error('This device ran out of storage before the import finished. Sync, then import the file again.');
   }
   return result;
 }
@@ -666,7 +753,7 @@ export async function sync() {
     const winners = latest([...synced.values(), ...snapshot]);
     const changes = winners.filter(row => synced.get(row.id)?.version !== row.version);
     if (changes.length) await push(changes);
-    for (const row of snapshot) dropChange(row.version);
+    await dropChanges(snapshot.map(row => row.version));
     if (snapshot.length) write('lastSync', Date.now());
     await rewriteRemote(dataKey);
     return snapshot.length ? 'Synced to your account.' : 'Your journal is up to date.';
@@ -689,7 +776,9 @@ async function clearDevice() {
   saved = false;
   idToken = '';
   expired = false;
+  // Clears the account's entries and the unsynced changes.
   await store.write([], [], true).catch(error => console.warn('Folio could not clear this device\'s copy:', error));
+  announce();
 }
 // Signs out and removes this account's journal from the device. It stays in the account.
 export async function signOut() {

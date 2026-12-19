@@ -1,5 +1,5 @@
 // Set by scripts/stamp-version.mjs from the contents of the files below. CI fails if it is stale.
-const version = 'cbdec3151312';
+const version = '6ea059c24ffe';
 const cachePrefix = 'folio-shell:' + self.registration.scope + ':';
 const cacheName = cachePrefix + version;
 // The app page is stored as './' only: hosts such as Cloudflare Pages redirect index.html to it.

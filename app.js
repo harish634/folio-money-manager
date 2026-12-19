@@ -2,7 +2,7 @@ import { config } from './config.js';
 import {
   account, categoryNames, changePassphrase, csv, currencies, dateKey, deleteAccount, disableEncryption, enableEncryption, importBackup,
   importFromDrive, joinWithPassphrase, keepStorage, latest, loadPending, lock, migrateLegacy, pending, prefs, prepareGoogle, recoverWithCode,
-  replaceRecoveryCode, restore, save, signIn, signOut, sync, unlock, useGuestMode
+  replaceRecoveryCode, restore, save, signIn, signOut, sync, unlock, useGuestMode, watchChanges
 } from './ledger.js';
 
 const main = document.querySelector('main');
@@ -878,9 +878,16 @@ window.addEventListener('storage', async event => {
   }
   applyTheme();
   if (locked()) return;
-  // Another tab may have saved changes, or uploaded them and kept them in this device's history.
+  // Changes kept in localStorage: by an older version of Folio in another tab, or where IndexedDB fails.
   if (event.key.includes(':operation:')) await loadPending();
   if (event.newValue === null) await restore();
+  renderUnlessTyping();
+});
+// Another tab saved changes, or uploaded them and kept them in this device's history.
+watchChanges(async () => {
+  if (locked()) return;
+  await loadPending();
+  await restore();
   renderUnlessTyping();
 });
 for (const type of ['pointerdown', 'keydown']) {

@@ -1,5 +1,5 @@
-// Keeps an on-device copy of the Google Drive archive in IndexedDB, so synced
-// history shows on startup and offline. Each store is a simple key-value map.
+// Keeps Folio's journal on the device in IndexedDB: the copy of the account's
+// entries and the changes not yet synced. Each store is a simple key-value map.
 
 function done(request) {
   return new Promise((resolve, reject) => {
@@ -12,7 +12,8 @@ function done(request) {
 export function memoryStore() {
   const map = new Map();
   return {
-    async entries() { return [...map].map(([key, value]) => [key, structuredClone(value)]); },
+    // All entries, or only those whose key starts with prefix.
+    async entries(prefix = '') { return [...map].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => [key, structuredClone(value)]); },
     async write(puts = [], deletes = [], reset = false) {
       if (reset) map.clear();
       for (const key of deletes) map.delete(key);
@@ -22,7 +23,8 @@ export function memoryStore() {
 }
 
 export function browserStore(name) {
-  if (typeof indexedDB === 'undefined') return memoryStore();
+  // fallback: nothing written here survives a restart.
+  if (typeof indexedDB === 'undefined') return { ...memoryStore(), fallback: true };
   let opening;
   const open = () => opening ??= new Promise((resolve, reject) => {
     const request = indexedDB.open(name, 1);
@@ -45,8 +47,9 @@ export function browserStore(name) {
     });
   }
   return {
-    async entries() {
-      const output = await run('readonly', store => ({ keys: done(store.getAllKeys()), values: done(store.getAll()) }));
+    async entries(prefix = '') {
+      const range = prefix ? IDBKeyRange.bound(prefix, prefix + '\uffff') : undefined;
+      const output = await run('readonly', store => ({ keys: done(store.getAllKeys(range)), values: done(store.getAll(range)) }));
       const [keys, values] = await Promise.all([output.keys, output.values]);
       return keys.map((key, index) => [key, values[index]]);
     },
