@@ -2,6 +2,7 @@
 // A key derived from the passphrase, and another derived from the recovery key,
 // each wrap (encrypt) that data key, so either one can open the journal.
 // Changing the passphrase re-wraps the data key without re-encrypting entries.
+// On one device, a passkey secret (fingerprint unlock) can wrap it too.
 
 // Exposed so tests can use fewer rounds. A keyring records its own round count.
 export const settings = { iterations: 600000 };
@@ -71,6 +72,11 @@ async function recoveryKey(bytes, salt) {
   const material = await crypto.subtle.importKey('raw', bytes, 'HKDF', false, ['deriveKey']);
   return crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt, info: encoder.encode('folio recovery key') }, material, { name: 'AES-GCM', length: 256 }, false, ['wrapKey', 'unwrapKey']);
 }
+// A passkey's PRF secret is random, so like the recovery key it needs only HKDF.
+async function secretKey(bytes, salt) {
+  const material = await crypto.subtle.importKey('raw', bytes, 'HKDF', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt, info: encoder.encode('folio fingerprint unlock') }, material, { name: 'AES-GCM', length: 256 }, false, ['wrapKey', 'unwrapKey']);
+}
 async function wrap(dataKey, wrappingKey) {
   const iv = random(12);
   return { iv: toBase64(iv), key: toBase64(await crypto.subtle.wrapKey('raw', dataKey, wrappingKey, { name: 'AES-GCM', iv })) };
@@ -78,6 +84,22 @@ async function wrap(dataKey, wrappingKey) {
 function unwrap(wrapped, wrappingKey) {
   return crypto.subtle.unwrapKey('raw', fromBase64(wrapped.key), wrappingKey, { name: 'AES-GCM', iv: fromBase64(wrapped.iv) },
     { name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
+}
+
+// Wraps the data key with another key, such as one that can't leave IndexedDB.
+export const wrapDataKey = wrap;
+export const unwrapDataKey = unwrap;
+// Wraps the data key with a secret from this device's passkey.
+export async function wrapWithSecret(dataKey, secret) {
+  const salt = random(16);
+  return { salt: toBase64(salt), ...await wrap(dataKey, await secretKey(secret, salt)) };
+}
+export async function openWithSecret(wrapped, secret) {
+  try {
+    return await unwrap(wrapped, await secretKey(secret, fromBase64(wrapped.salt)));
+  } catch {
+    throw wrongSecret('Fingerprint unlock could not open this journal. Use your passphrase.');
+  }
 }
 
 export function isKeyring(value) {

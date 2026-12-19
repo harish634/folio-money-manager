@@ -47,3 +47,5 @@ label.check{display:flex;align-items:center;gap:9px;font-size:14px}label.check i
 .welcome-card,.welcome-card form{display:grid;gap:10px}.welcome-card p{margin:4px 0 8px}.welcome-card .fine{font-size:12px;line-height:1.5;margin-top:8px}.welcome-card .fine a{color:var(--accent,#5032bc);text-decoration:underline}
 .google-button{display:flex;justify-content:center;min-height:44px;color:var(--muted);font-size:13px}.settings .google-button{justify-content:flex-start;margin:4px 0 6px}
 .danger-zone{border-top:1px solid var(--line);margin-top:14px;padding-top:14px}.danger-link{color:var(--danger,#a33450)}
+.fingerprint-row{margin-top:18px;padding-top:16px;border-top:1px solid var(--line)}.fingerprint-row h3{font-size:15px;margin-bottom:6px}
+.lock-card [data-action="fingerprint-unlock"]{width:100%;margin-top:17px}

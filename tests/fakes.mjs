@@ -165,9 +165,11 @@ const offline = () => Promise.reject(new TypeError('Failed to fetch'));
 // Each device loads its own copy of ledger.js, with its own browser storage,
 // as the app does on startup. Call use() before acting on an earlier device.
 let instances = 0;
-export async function device({ backend, storage = browserStorage(), store = memoryStore() } = {}) {
+// session is the tab's sessionStorage: pass it again to simulate a reload of the same tab.
+export async function device({ backend, storage = browserStorage(), store = memoryStore(), session = browserStorage() } = {}) {
   const use = () => {
     globalThis.localStorage = storage;
+    globalThis.sessionStorage = session;
     globalThis.fetch = backend?.fetch ?? offline;
   };
   use();
@@ -175,7 +177,7 @@ export async function device({ backend, storage = browserStorage(), store = memo
   ledger.useStore(store);
   await ledger.loadPending();
   await ledger.restore();
-  return { ledger, storage, store, use };
+  return { ledger, storage, store, session, use };
 }
 // A device signed in to the given account.
 export async function signedIn(backend, uid = 'person-1', options = {}) {

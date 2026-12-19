@@ -2,8 +2,10 @@ import { config } from './config.js';
 import {
   account, categoryNames, changePassphrase, csv, currencies, dateKey, deleteAccount, disableEncryption, enableEncryption, importBackup,
   importFromDrive, joinWithPassphrase, keepStorage, latest, loadPending, lock, migrateLegacy, pending, prefs, prepareGoogle, recoverWithCode,
-  replaceRecoveryCode, restore, save, signIn, signOut, sync, unlock, useGuestMode, watchChanges
+  replaceRecoveryCode, restore, save, signIn, signOut, sync, unlock, useGuestMode, watchChanges,
+  disableFingerprint, enableFingerprint, fingerprintRequest, resumeUnlock, sessionPrefs, unlockWithFingerprint
 } from './ledger.js';
+import { createFingerprintKey, fingerprintAvailable, fingerprintSecret, forgetPasskey } from './fingerprint.js';
 
 const main = document.querySelector('main');
 const editor = document.querySelector('#editor');
@@ -38,6 +40,9 @@ let updateRequested = false;
 const lockDelay = 5 * 60 * 1000;
 let unlocked = false;
 let lastActivity = Date.now();
+// When this tab last saved its activity time to sessionStorage, so a reload knows it.
+let activitySaved = 0;
+let fingerprintSupported = false;
 let unlockAfter = 0;
 let failedUnlocks = 0;
 // The lock encrypts the journal. Locks set up before encryption existed only hide the screen.
@@ -67,8 +72,17 @@ async function matchesPassphrase(passphrase) {
   const [salt, hash] = prefs.read('privacyLock').split('.');
   return Boolean(hash) && await passphraseHash(passphrase, salt) === hash;
 }
+// Records activity. While unlocked, a reload within five minutes of it keeps Folio open.
+function markActive(now = Date.now()) {
+  lastActivity = now;
+  if (!unlocked || !lockEnabled() || now - activitySaved < 10000) return;
+  activitySaved = now;
+  sessionPrefs.write('activeAt', String(now));
+}
 function lockApp() {
   if (!lockEnabled()) return;
+  sessionPrefs.forget('activeAt');
+  activitySaved = 0;
   unlocked = false;
   unlockWith = 'passphrase';
   lock();
@@ -358,11 +372,13 @@ const recoveryFields = () => '<label>Recovery key<input name="code" required max
 function lockCard() {
   const head = '<section class="card"><div class="section-head"><h2>Privacy lock</h2><span class="badge">';
   if (account.encrypted) {
-    return head + 'On · Encrypted</span></div><p>Your journal is encrypted on this device and in your account. Folio asks for your passphrase when it opens and after five minutes without activity.</p>' +
+    return head + 'On · Encrypted</span></div><p>Your journal is encrypted on this device and in your account. Folio asks for your passphrase' +
+      (account.fingerprint ? ' or fingerprint' : '') + ' when it opens and after five minutes without activity. Reloading the page doesn\'t lock it.</p>' +
       '<form id="lock-settings">' + passwordField('Current passphrase', 'passphrase', 'current-password') +
       '<p>To change your passphrase, also enter a new one.</p>' + newPassphraseFields(false) +
       '<div class="actions"><button class="button" name="intent" value="change">Change passphrase</button><button class="button" name="intent" value="recovery">New recovery key</button>' +
-      '<button class="button" name="intent" value="off">Turn off lock</button><button type="button" class="button primary" data-action="lock">Lock now</button></div></form></section>';
+      '<button class="button" name="intent" value="off">Turn off lock</button><button type="button" class="button primary" data-action="lock">Lock now</button></div></form>' +
+      fingerprintPart() + '</section>';
   }
   if (lockEnabled()) {
     return head + 'On</span></div><p>This lock hides Folio but doesn\'t encrypt your entries. To encrypt them, turn the lock off, then turn it on again.</p>' +
@@ -377,6 +393,15 @@ function lockCard() {
     '<form id="lock-settings">' + passwordField('Create a passphrase', 'passphrase', 'new-password', true, passphraseLength) +
     passwordField('Confirm passphrase', 'confirm', 'new-password', true, passphraseLength) +
     '<div class="actions"><button class="button primary" name="intent" value="on">Turn on lock</button></div></form></section>';
+}
+function fingerprintPart() {
+  if (account.fingerprint) {
+    return '<div class="fingerprint-row"><h3>Fingerprint unlock</h3><p>On for this device. Folio opens with your fingerprint or screen lock instead of your passphrase.</p>' +
+      '<div class="actions"><button type="button" class="button" data-action="fingerprint-off">Turn off fingerprint unlock</button></div></div>';
+  }
+  if (!fingerprintSupported) return '';
+  return '<div class="fingerprint-row"><h3>Fingerprint unlock</h3><p>Open Folio on this device with your fingerprint or screen lock instead of typing your passphrase. ' +
+    'Your passphrase and recovery key still work.</p><div class="actions"><button type="button" class="button" data-action="fingerprint-on">Turn on fingerprint unlock</button></div></div>';
 }
 // Shown on a device whose synced journal was encrypted by another device.
 function joinCard() {
@@ -405,11 +430,13 @@ function render() {
   if (locked()) {
     const recovering = unlockWith === 'recovery' && account.encrypted;
     if (main.querySelector('#unlock-form[data-with="' + (recovering ? 'recovery' : 'passphrase') + '"]')) return;
-    main.innerHTML = '<section class="card lock-card"><h1>Folio is locked</h1><p>' +
-      (recovering ? 'Enter your recovery key and choose a new passphrase.' : 'Enter your passphrase to open your journal.') + '</p>' +
+    const fingerprint = account.fingerprint && !recovering;
+    main.innerHTML = '<section class="card lock-card"><h1>Folio is locked</h1>' +
+      (fingerprint ? '<button type="button" class="button primary" data-action="fingerprint-unlock">Unlock with fingerprint</button><p>Or enter your passphrase.</p>' :
+        '<p>' + (recovering ? 'Enter your recovery key and choose a new passphrase.' : 'Enter your passphrase to open your journal.') + '</p>') +
       '<form id="unlock-form" data-with="' + (recovering ? 'recovery' : 'passphrase') + '">' +
       (recovering ? recoveryFields() : passwordField('Passphrase', 'passphrase', 'current-password')) +
-      '<p id="unlock-error" role="status"></p><button class="button primary">' + (recovering ? 'Set passphrase and unlock' : 'Unlock Folio') + '</button>' +
+      '<p id="unlock-error" role="status"></p><button class="button' + (fingerprint ? '' : ' primary') + '">' + (recovering ? 'Set passphrase and unlock' : 'Unlock Folio') + '</button>' +
       (account.encrypted ? '<button type="button" class="plain" data-action="unlock-with">' +
         (recovering ? 'Use your passphrase instead' : 'Forgot your passphrase? Use your recovery key') + '</button>' : '') + '</form></section>';
     return;
@@ -440,6 +467,32 @@ function render() {
     categories: () => categoryPage(period), settings })[current]();
   renderResults(period);
   mountGoogleButtons();
+}
+const fingerprintProblem = error => error?.name === 'NotAllowedError' ? 'The fingerprint check was cancelled or timed out. Try again, or use your passphrase.' :
+  error?.name === 'InvalidStateError' ? 'This device already has a Folio passkey. Turn fingerprint unlock off and on again.' :
+  error?.message || 'Fingerprint unlock didn\'t work. Use your passphrase.';
+// quiet: the automatic prompt when Folio opens. If the browser refuses it, the button stays.
+async function fingerprintUnlock({ quiet = false } = {}) {
+  const request = fingerprintRequest();
+  if (!request || !locked()) return;
+  const report = message => {
+    const box = main.querySelector('#unlock-error');
+    if (box) box.textContent = message;
+    else toast(message);
+  };
+  try {
+    await unlockWithFingerprint(await fingerprintSecret(request));
+  } catch (error) {
+    if (!quiet) report(fingerprintProblem(error));
+    return;
+  }
+  failedUnlocks = 0;
+  unlockAfter = 0;
+  unlocked = true;
+  unlockWith = 'passphrase';
+  markActive();
+  render();
+  scheduleSync();
 }
 function toast(message) {
   toastBox.textContent = message;
@@ -563,6 +616,27 @@ main.addEventListener('click', async event => {
       else updateWorker?.postMessage('skip-waiting');
       break;
     case 'lock': lockApp(); break;
+    case 'fingerprint-unlock': await fingerprintUnlock(); break;
+    case 'fingerprint-on':
+      try {
+        const key = await createFingerprintKey('Folio · ' + (account.user?.email || 'this device'));
+        try {
+          await enableFingerprint(key);
+        } catch (error) {
+          forgetPasskey(key.credential);
+          throw error;
+        }
+        render();
+        toast('Fingerprint unlock is on for this device.');
+      } catch (error) {
+        toast(fingerprintProblem(error));
+      }
+      break;
+    case 'fingerprint-off':
+      forgetPasskey(disableFingerprint());
+      render();
+      toast('Fingerprint unlock is off. If your device still lists a Folio passkey, you can delete it in its password manager.');
+      break;
     case 'unlock-with':
       unlockWith = unlockWith === 'recovery' ? 'passphrase' : 'recovery';
       render();
@@ -706,7 +780,7 @@ main.addEventListener('submit', async event => {
       unlockAfter = 0;
       unlocked = true;
       unlockWith = 'passphrase';
-      lastActivity = Date.now();
+      markActive();
       render();
       if (recovering) toast('Passphrase changed. Your recovery key still works.');
       scheduleSync();
@@ -722,7 +796,7 @@ main.addEventListener('submit', async event => {
       }
       unlocked = true;
       joinWith = 'passphrase';
-      lastActivity = Date.now();
+      markActive();
       render();
       toast('Encrypted journal opened.');
       await runSync('manual');
@@ -746,7 +820,7 @@ main.addEventListener('submit', async event => {
       }
       const recoveryCode = await enableEncryption(passphrase);
       unlocked = true;
-      lastActivity = Date.now();
+      markActive();
       render();
       showRecoveryCode(recoveryCode);
       toast('Privacy lock on. Your journal is encrypted on this device.');
@@ -893,7 +967,7 @@ watchChanges(async () => {
 for (const type of ['pointerdown', 'keydown']) {
   document.addEventListener(type, () => {
     if (lockEnabled() && unlocked && Date.now() - lastActivity >= lockDelay) lockApp();
-    lastActivity = Date.now();
+    markActive();
   }, { capture: true });
 }
 window.addEventListener('online', checkSchedule);
@@ -942,12 +1016,27 @@ if ('serviceWorker' in navigator) {
     location.reload();
   });
 }
+// After a reload in the same tab, Folio stays open if it was unlocked and in use
+// within the last five minutes.
+async function resumeSession() {
+  const activeAt = Number(sessionPrefs.read('activeAt'));
+  if (!lockEnabled() || !activeAt || Date.now() - activeAt >= lockDelay) return;
+  if (account.encrypted && !await resumeUnlock()) return;
+  unlocked = true;
+  lastActivity = activeAt;
+}
+fingerprintAvailable().then(available => {
+  fingerprintSupported = available;
+  if (available && page() === 'settings' && !locked()) renderUnlessTyping();
+});
 // Show the journal kept on this device. If storage is slow, show the page anyway.
-// An encrypted journal waits for the passphrase.
+// An encrypted journal waits for the passphrase or fingerprint.
 const slowStorage = setTimeout(render, 1500);
-(account.encrypted ? Promise.resolve() : openJournal()).finally(() => {
+resumeSession().catch(() => {}).then(() => account.encrypted && !unlocked ? undefined : openJournal()).finally(() => {
   clearTimeout(slowStorage);
   render();
   checkSchedule();
+  // Ask for the fingerprint straight away when Folio opens locked.
+  if (locked() && account.fingerprint && !document.hidden) fingerprintUnlock({ quiet: true });
 });
 

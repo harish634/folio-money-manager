@@ -1,7 +1,8 @@
 import { config } from './config.js';
 import { browserStore } from './store.js';
 import {
-  createKeyring, isKeyring, isSealed, openWithPassphrase, openWithRecoveryCode, seal, unseal, withPassphrase, withRecoveryCode
+  createKeyring, isKeyring, isSealed, openWithPassphrase, openWithRecoveryCode, openWithSecret, seal, unseal, unwrapDataKey, withPassphrase,
+  withRecoveryCode, wrapDataKey, wrapWithSecret
 } from './vault.js';
 
 const prefix = 'folio-v1:' + new URL('./', import.meta.url).pathname + ':';
@@ -21,6 +22,14 @@ const driveScope = 'https://www.googleapis.com/auth/drive.appdata';
 const read = (key, fallback = '') => localStorage.getItem(prefix + key) ?? fallback;
 const write = (key, value) => localStorage.setItem(prefix + key, value);
 const forget = key => localStorage.removeItem(prefix + key);
+// This tab's sessionStorage: kept across reloads, cleared when the tab or app closes.
+export const sessionPrefs = {
+  read: key => { try { return globalThis.sessionStorage?.getItem(prefix + key) ?? ''; } catch { return ''; } },
+  write: (key, value) => { try { globalThis.sessionStorage?.setItem(prefix + key, value); } catch { /* Reloads ask for the passphrase. */ } },
+  forget: key => { try { globalThis.sessionStorage?.removeItem(prefix + key); } catch { /* Nothing kept. */ } }
+};
+// IndexedDB entry: a key that wraps the data key for reloads. It can't be read out of the browser.
+const unlockKey = 'unlock-key';
 const categories = {
   expense: ['Food & groceries', 'Shopping', 'Home & bills', 'Transport', 'Entertainment', 'Health', 'Travel', 'Other'],
   income: ['Salary', 'Freelance', 'Interest', 'Gifts', 'Other income']
@@ -114,6 +123,8 @@ export const account = {
   get encrypted() { return Boolean(localKeyring()); },
   // The account's journal is encrypted and this device needs the passphrase to open it.
   get joinable() { return Boolean(accountKeyring); },
+  // This device can open the encrypted journal with its passkey.
+  get fingerprint() { return Boolean(fingerprintSlot()); },
   // A change has waited more than a day to reach the account.
   get due() {
     const rows = pending();
@@ -380,12 +391,94 @@ async function cacheEntries(rows) {
   }
 }
 
+// Lets this tab reopen the journal after a reload without the passphrase: the data
+// key, wrapped with a key that stays in IndexedDB, goes to this tab's sessionStorage.
+// Either half alone opens nothing. Locking removes it.
+async function rememberUnlock() {
+  const keyring = localKeyring();
+  if (!dataKey || !keyring || store.fallback || !globalThis.sessionStorage) return;
+  try {
+    let wrapping = (await store.entries(unlockKey)).find(([key]) => key === unlockKey)?.[1];
+    if (!wrapping) {
+      wrapping = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['wrapKey', 'unwrapKey']);
+      await store.write([[unlockKey, wrapping]]);
+    }
+    sessionPrefs.write('unlock', JSON.stringify({ keyring: keyring.id, ...await wrapDataKey(dataKey, wrapping) }));
+  } catch (error) {
+    console.warn('Folio will ask for the passphrase after a reload:', error);
+  }
+}
+// After a reload, reopens the journal this tab had unlocked. Returns whether it did.
+// Call loadPending and restore afterwards.
+export async function resumeUnlock() {
+  const keyring = localKeyring();
+  if (dataKey || !keyring) return Boolean(dataKey);
+  try {
+    const saved = JSON.parse(sessionPrefs.read('unlock') || 'null');
+    if (saved?.keyring !== keyring.id) return false;
+    const wrapping = (await store.entries(unlockKey)).find(([key]) => key === unlockKey)?.[1];
+    if (!wrapping) return false;
+    dataKey = await unwrapDataKey(saved, wrapping);
+    lockRequested = false;
+    return true;
+  } catch (error) {
+    console.warn('Folio could not reopen the journal after the reload:', error);
+    sessionPrefs.forget('unlock');
+    return false;
+  }
+}
+// Fingerprint unlock: the data key wrapped with this device's passkey secret,
+// kept only on this device: { keyring, credential, prfSalt, salt, iv, key }.
+function fingerprintSlot() {
+  try {
+    const slot = JSON.parse(read('fingerprint') || 'null');
+    const keyring = localKeyring();
+    return keyring && slot?.keyring === keyring.id && typeof slot.credential === 'string' && typeof slot.prfSalt === 'string' &&
+      typeof slot.key === 'string' ? slot : null;
+  } catch {
+    return null;
+  }
+}
+// What fingerprint.js needs to ask the passkey for its secret, or null.
+export function fingerprintRequest() {
+  const slot = fingerprintSlot();
+  return slot && { credential: slot.credential, prfSalt: slot.prfSalt };
+}
+export async function enableFingerprint({ credential, prfSalt, secret }) {
+  const keyring = localKeyring();
+  if (!keyring) throw new Error('Turn on the privacy lock first.');
+  needsUnlock();
+  write('fingerprint', JSON.stringify({ schema: 1, keyring: keyring.id, credential, prfSalt, ...await wrapWithSecret(dataKey, secret) }));
+}
+// Turns fingerprint unlock off. Returns the passkey's ID, so the app can ask to remove it.
+export function disableFingerprint() {
+  let credential = '';
+  try {
+    credential = JSON.parse(read('fingerprint') || 'null')?.credential ?? '';
+  } catch {
+    // Removed below.
+  }
+  forget('fingerprint');
+  return credential;
+}
+export async function unlockWithFingerprint(secret) {
+  const slot = fingerprintSlot();
+  if (!slot) throw new Error('Fingerprint unlock is off on this device. Use your passphrase.');
+  const key = await openWithSecret(slot, secret);
+  lockRequested = false;
+  dataKey = key;
+  await loadPending();
+  await restore();
+  await rememberUnlock();
+}
+
 // Clears decrypted data from memory. Waits for a running sync to finish first.
 export function lock() {
   if (busy) {
     lockRequested = true;
     return;
   }
+  sessionPrefs.forget('unlock');
   dataKey = null;
   pendingRows = new Map();
   synced = new Map();
@@ -400,6 +493,7 @@ export async function unlock(passphrase) {
   dataKey = key;
   await loadPending();
   await restore();
+  await rememberUnlock();
 }
 // Makes a keyring this device's lock and re-stores the device's copy encrypted.
 // The next sync encrypts the account's copy.
@@ -408,10 +502,13 @@ async function adopt(keyring, key) {
   await loadPending();
   write('keyring', JSON.stringify(keyring));
   forget('privacyLock');
+  // A passkey set up for an earlier lock can't open this one.
+  forget('fingerprint');
   accountKeyring = null;
   dataKey = key;
   await rewritePending();
   await cacheEntries([...synced.values()]);
+  await rememberUnlock();
 }
 // Turns on encryption with a new passphrase. Returns the recovery key to show once.
 export async function enableEncryption(passphrase) {
@@ -439,6 +536,7 @@ export async function recoverWithCode(code, passphrase) {
     dataKey = key;
     await loadPending();
     await restore();
+    await rememberUnlock();
   } else {
     await adopt(next, key);
   }
@@ -477,13 +575,20 @@ export async function disableEncryption(passphrase) {
         if (remoteKeyring?.id === keyring.id) await putKeyring({ schema: 1, id: keyring.id, updated: Date.now(), disabled: true });
       }
     }
-    forget('keyring');
+    forgetLockKeys();
     dataKey = null;
     await rewritePending();
     await cacheEntries([...synced.values()]);
   } finally {
     finish();
   }
+}
+// Removes the lock's keys from this device: the keyring, fingerprint unlock and the reload key.
+function forgetLockKeys() {
+  forget('keyring');
+  forget('fingerprint');
+  sessionPrefs.forget('unlock');
+  store.write([], [unlockKey]).catch(() => {});
 }
 
 let persistAsked = false;
@@ -690,7 +795,7 @@ async function pull() {
   await cacheEntries(changed);
   if (disabledElsewhere) {
     // Turned off on another device, which rewrote the account's journal unencrypted.
-    forget('keyring');
+    forgetLockKeys();
     dataKey = null;
     await rewritePending();
     await cacheEntries([...synced.values()]);
@@ -764,7 +869,8 @@ export async function sync() {
 // Removes the account's journal and settings from this device.
 async function clearDevice() {
   for (const key of Object.keys(localStorage)) if (key.startsWith(prefix + operation)) localStorage.removeItem(key);
-  ['session', 'uid', 'keyring', 'lastSync', 'privacyLock', 'guest'].forEach(forget);
+  ['session', 'uid', 'keyring', 'lastSync', 'privacyLock', 'guest', 'fingerprint'].forEach(forget);
+  sessionPrefs.forget('unlock');
   dataKey = null;
   accountKeyring = null;
   remoteKeyring = null;

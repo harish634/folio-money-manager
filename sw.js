@@ -1,9 +1,9 @@
 // Set by scripts/stamp-version.mjs from the contents of the files below. CI fails if it is stale.
-const version = '6ea059c24ffe';
+const version = '0c15db5f77b0';
 const cachePrefix = 'folio-shell:' + self.registration.scope + ':';
 const cacheName = cachePrefix + version;
 // The app page is stored as './' only: hosts such as Cloudflare Pages redirect index.html to it.
-const assets = ['./', './app.js', './ledger.js', './config.js', './store.js', './vault.js', './styles.css', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
+const assets = ['./', './app.js', './ledger.js', './config.js', './store.js', './vault.js', './fingerprint.js', './styles.css', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 const scopePath = new URL(self.registration.scope).pathname;
 
 self.addEventListener('install', event => {
